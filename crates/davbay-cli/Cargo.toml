@@ -1,0 +1,29 @@
+[package]
+name = "davbay-cli"
+description = "Standalone davbay CalDAV/CardDAV server daemon and management CLI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "davbay"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+davbay-store.workspace = true
+davbay-server.workspace = true
+
+axum.workspace = true
+clap.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

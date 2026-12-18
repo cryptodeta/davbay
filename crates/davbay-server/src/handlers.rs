@@ -8,29 +8,32 @@ use axum::Json;
 use serde_json::json;
 use uuid::Uuid;
 
+use chrono::{Duration as ChronoDuration, Utc};
 use davbay_ical::{build_free_busy_calendar, parse_ical_datetime, ComponentKind, ICalendar};
 use davbay_store::{
-    format_sync_token, parse_sync_token, AclPrivilege, CollectionKind, CollectionPatch, DavStore,
-    NewCollection, NewObject, NewScheduleMessage, Principal, PutCondition, PutOutcome,
-    ScheduleBoxKind,
+    compute_schedule_tag, format_sync_token, parse_sync_token, AclEntry, AclPrivilege,
+    CollectionKind, CollectionPatch, DavStore, LockScope, NewCollection, NewLock, NewObject,
+    NewScheduleMessage, Principal, PutCondition, PutOutcome, ScheduleBoxKind,
 };
 use davbay_vcard::{CardFilter, FilterTest, MatchType, ParamFilter, PropFilter, TextMatch, VCard};
 use davbay_xml::{
-    parse_mkcalendar, parse_mkcol, parse_propfind, parse_proppatch, parse_report, DavResponse,
-    Multistatus, PropStat, PropUpdate, PropValue, PropfindRequest, ReportRequest,
-    ScheduleRecipientResponse, ScheduleResponse, XmlFilterTest, XmlMatchType, XmlPropFilter,
-    NS_APPLE_ICAL, NS_CALDAV, NS_CARDDAV, NS_DAV,
+    parse_acl, parse_lockinfo, parse_mkcalendar, parse_mkcol, parse_propfind, parse_proppatch,
+    parse_report, serialize_lock_prop, serialize_principal_search_property_set, AceXml,
+    ActiveLockXml, DavResponse, Multistatus, PropStat, PropUpdate, PropValue, PropfindRequest,
+    ReportRequest, ScheduleRecipientResponse, ScheduleResponse, XmlAcePrincipal, XmlFilterTest,
+    XmlLockScope, XmlMatchType, XmlPropFilter, NS_APPLE_ICAL, NS_CALDAV, NS_CARDDAV, NS_DAV,
 };
 
 use crate::auth::{parse_authorization_header, DavAuthBackend};
 use crate::error::ServerError;
+use crate::imip::ImipMessage;
 use crate::props;
 use crate::AppState;
 
 const DAV_CAPABILITIES: &str =
-    "1, 2, 3, calendar-access, addressbook, calendar-auto-schedule, access-control, sync-collection";
+    "1, 2, 3, calendar-access, addressbook, calendar-auto-schedule, calendar-proxy, access-control, sync-collection, extended-mkcol";
 const DAV_ALLOW_METHODS: &str =
-    "OPTIONS, GET, HEAD, PUT, POST, DELETE, PROPFIND, PROPPATCH, REPORT, MKCALENDAR, MKCOL";
+    "OPTIONS, GET, HEAD, PUT, POST, DELETE, PROPFIND, PROPPATCH, REPORT, MKCALENDAR, MKCOL, COPY, MOVE, LOCK, UNLOCK, ACL";
 
 /// Simple health check endpoint.
 pub async fn healthz() -> impl IntoResponse {
@@ -165,6 +168,36 @@ pub async fn dav_root<S: DavStore, A: DavAuthBackend>(
     }
 }
 
+/// Handler for `/dav/principals` and `/dav/principals/` (RFC 3744 principal discovery & search).
+pub async fn principals_collection<S: DavStore, A: DavAuthBackend>(
+    State(state): State<Arc<AppState<S, A>>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    if method == Method::OPTIONS {
+        return Ok(options_response());
+    }
+    let _actor = authenticate_principal(&state, &headers).await?;
+    let base = state.config.base_path.trim_end_matches('/');
+
+    match method.as_str() {
+        "PROPFIND" => {
+            let req = parse_propfind(&body)?;
+            let depth = parse_depth(&headers);
+            let mut responses = vec![props::principals_collection_response(base, &req)];
+            if depth >= 1 {
+                for p in state.store.list_principals().await? {
+                    responses.push(props::principal_response(base, &p, &req));
+                }
+            }
+            multistatus_response(&Multistatus::new(responses))
+        }
+        "REPORT" => handle_principal_report(&state.store, base, &body).await,
+        _ => Err(ServerError::MethodNotAllowed),
+    }
+}
+
 /// Handler for `/dav/principals/{username}` and `/dav/principals/{username}/`.
 pub async fn principal_resource<S: DavStore, A: DavAuthBackend>(
     State(state): State<Arc<AppState<S, A>>>,
@@ -183,8 +216,155 @@ pub async fn principal_resource<S: DavStore, A: DavAuthBackend>(
     match method.as_str() {
         "PROPFIND" => {
             let req = parse_propfind(&body)?;
-            let ms = Multistatus::new(vec![props::principal_response(base, &principal, &req)]);
+            let delegated = state.store.list_delegated_collections(principal.id).await?;
+            let mut read_for = Vec::new();
+            let mut write_for = Vec::new();
+            for d in delegated {
+                let owner_href = format!("{base}/principals/{}/", d.owner.username);
+                if AclPrivilege::satisfies(&d.privileges, AclPrivilege::Write) {
+                    if !write_for.contains(&owner_href) {
+                        write_for.push(owner_href);
+                    }
+                } else if AclPrivilege::satisfies(&d.privileges, AclPrivilege::Read)
+                    && !read_for.contains(&owner_href)
+                {
+                    read_for.push(owner_href);
+                }
+            }
+            let ms = Multistatus::new(vec![props::principal_response_with_delegation(
+                base, &principal, &read_for, &write_for, &req,
+            )]);
             multistatus_response(&ms)
+        }
+        "REPORT" => handle_principal_report(&state.store, base, &body).await,
+        _ => Err(ServerError::MethodNotAllowed),
+    }
+}
+
+/// Handler for Apple Calendar `/dav/principals/{username}/calendar-proxy-read/`.
+pub async fn calendar_proxy_read<S: DavStore, A: DavAuthBackend>(
+    State(state): State<Arc<AppState<S, A>>>,
+    Path(username): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    calendar_proxy_handler(state, username, false, method, headers, body).await
+}
+
+/// Handler for Apple Calendar `/dav/principals/{username}/calendar-proxy-write/`.
+pub async fn calendar_proxy_write<S: DavStore, A: DavAuthBackend>(
+    State(state): State<Arc<AppState<S, A>>>,
+    Path(username): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    calendar_proxy_handler(state, username, true, method, headers, body).await
+}
+
+async fn calendar_proxy_handler<S: DavStore, A: DavAuthBackend>(
+    state: Arc<AppState<S, A>>,
+    username: String,
+    is_write: bool,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    if method == Method::OPTIONS {
+        return Ok(options_response());
+    }
+    let _actor = authenticate_principal(&state, &headers).await?;
+    let owner = state.store.get_principal_by_username(&username).await?;
+    let base = state.config.base_path.trim_end_matches('/');
+
+    match method.as_str() {
+        "PROPFIND" => {
+            let req = parse_propfind(&body)?;
+            let cals = state
+                .store
+                .list_collections(owner.id, CollectionKind::Calendar)
+                .await?;
+            let mut members = Vec::new();
+            for col in cals {
+                for entry in state.store.get_acls(col.id).await? {
+                    let has_write = AclPrivilege::satisfies(&entry.privileges, AclPrivilege::Write);
+                    let has_read = AclPrivilege::satisfies(&entry.privileges, AclPrivilege::Read);
+                    let matches = if is_write {
+                        has_write
+                    } else {
+                        has_read && !has_write
+                    };
+                    if matches {
+                        if let Ok(grantee) = state
+                            .store
+                            .get_principal_by_id(entry.grantee_principal_id)
+                            .await
+                        {
+                            let href = format!("{base}/principals/{}/", grantee.username);
+                            if !members.contains(&href) {
+                                members.push(href);
+                            }
+                        }
+                    }
+                }
+            }
+            let ms = Multistatus::new(vec![props::calendar_proxy_response(
+                base,
+                &owner.username,
+                is_write,
+                &members,
+                &req,
+            )]);
+            multistatus_response(&ms)
+        }
+        _ => Err(ServerError::MethodNotAllowed),
+    }
+}
+
+async fn handle_principal_report<S: DavStore>(
+    store: &S,
+    base: &str,
+    body: &[u8],
+) -> Result<Response, ServerError> {
+    match parse_report(body)? {
+        ReportRequest::PrincipalSearchPropertySet => {
+            let xml = serialize_principal_search_property_set()?;
+            let mut resp = (StatusCode::OK, xml).into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/xml; charset=utf-8"),
+            );
+            Ok(resp)
+        }
+        ReportRequest::PrincipalPropertySearch { clauses, props } => {
+            let prop_req = if props.is_empty() {
+                PropfindRequest::AllProp
+            } else {
+                PropfindRequest::Prop(props)
+            };
+            let candidates = if clauses.is_empty() {
+                store.list_principals().await?
+            } else if clauses.len() == 1 {
+                store.search_principals(&clauses[0].match_text).await?
+            } else {
+                let all = store.list_principals().await?;
+                all.into_iter()
+                    .filter(|p| {
+                        clauses.iter().all(|c| {
+                            let q = c.match_text.trim().to_ascii_lowercase();
+                            p.username.to_ascii_lowercase().contains(&q)
+                                || p.display_name.to_ascii_lowercase().contains(&q)
+                                || p.email.to_ascii_lowercase().contains(&q)
+                        })
+                    })
+                    .collect()
+            };
+            let responses: Vec<DavResponse> = candidates
+                .iter()
+                .map(|p| props::principal_response(base, p, &prop_req))
+                .collect();
+            multistatus_response(&Multistatus::new(responses))
         }
         _ => Err(ServerError::MethodNotAllowed),
     }
@@ -401,28 +581,100 @@ async fn collection_handler<S: DavStore, A: DavAuthBackend>(
             let req = parse_propfind(&body)?;
             let depth = parse_depth(&headers);
             let privs = effective_privilege_names(&state.store, col.id, actor.id).await?;
-            let mut responses = vec![props::collection_response(
+            let aces = build_collection_aces(&state.store, base, &owner, col.id).await?;
+            let col_path = format!(
+                "{base}/{}/{}/{}/",
+                kind.path_segment(),
+                owner.username,
+                col.slug
+            );
+            let col_locks = state.store.get_locks(&col_path).await?;
+            let mut responses = vec![props::collection_response_full(
                 base,
                 &owner.username,
                 &col,
                 &privs,
+                &aces,
+                &col_locks,
                 &req,
             )];
 
             if depth >= 1 {
                 let objs = state.store.list_objects(col.id).await?;
                 for obj in &objs {
-                    responses.push(props::object_response(
+                    let obj_path = format!("{col_path}{}", obj.href_name);
+                    let obj_locks = state.store.get_locks(&obj_path).await?;
+                    responses.push(props::object_response_full(
                         base,
                         &owner.username,
                         kind,
                         &col.slug,
                         obj,
+                        None,
+                        &obj_locks,
                         &req,
                     ));
                 }
             }
             multistatus_response(&Multistatus::new(responses))
+        }
+        "ACL" => {
+            let col = state.store.get_collection(owner.id, kind, &slug).await?;
+            if actor.id != owner.id {
+                ensure_privilege(&state.store, col.id, actor.id, AclPrivilege::WriteAcl).await?;
+            }
+            let acl_req = parse_acl(&body)?;
+            let mut entries = Vec::new();
+            for ace in acl_req.aces {
+                let grantee = match ace.principal {
+                    XmlAcePrincipal::Href(href) => {
+                        let uname =
+                            extract_principal_username_from_href(&href).ok_or_else(|| {
+                                ServerError::BadRequest(format!("invalid principal href: {href}"))
+                            })?;
+                        state.store.get_principal_by_username(uname).await?
+                    }
+                    XmlAcePrincipal::SelfPrincipal => actor.clone(),
+                    XmlAcePrincipal::All
+                    | XmlAcePrincipal::Authenticated
+                    | XmlAcePrincipal::Unauthenticated => {
+                        continue;
+                    }
+                };
+                if grantee.id == owner.id {
+                    continue;
+                }
+                let privs: Vec<AclPrivilege> = ace
+                    .privileges
+                    .iter()
+                    .filter_map(|p| AclPrivilege::from_dav_name(p))
+                    .collect();
+                if !privs.is_empty() {
+                    entries.push(AclEntry {
+                        collection_id: col.id,
+                        grantee_principal_id: grantee.id,
+                        privileges: privs,
+                    });
+                }
+            }
+            state.store.replace_acls(col.id, entries).await?;
+            Ok(StatusCode::OK.into_response())
+        }
+        "LOCK" => {
+            let col = state.store.get_collection(owner.id, kind, &slug).await?;
+            ensure_privilege(&state.store, col.id, actor.id, AclPrivilege::Write).await?;
+            let col_path = format!(
+                "{base}/{}/{}/{}/",
+                kind.path_segment(),
+                owner.username,
+                col.slug
+            );
+            handle_lock(&state.store, &col_path, &actor, &headers, &body).await
+        }
+        "UNLOCK" => {
+            let col = state.store.get_collection(owner.id, kind, &slug).await?;
+            ensure_privilege(&state.store, col.id, actor.id, AclPrivilege::Write).await?;
+            handle_unlock(&state.store, &headers).await
         }
         "PROPPATCH" => {
             let col = state.store.get_collection(owner.id, kind, &slug).await?;
@@ -649,20 +901,47 @@ async fn handle_report<S: DavStore>(
                 PropfindRequest::Prop(req_props)
             };
 
+            let expand_bounds = filter.expand.as_ref().and_then(|tr| {
+                Some((
+                    parse_ical_datetime(tr.start.as_deref()?)?,
+                    parse_ical_datetime(tr.end.as_deref()?)?,
+                ))
+            });
+            let limit_rec_bounds = filter.limit_recurrence_set.as_ref().and_then(|tr| {
+                Some((
+                    parse_ical_datetime(tr.start.as_deref()?)?,
+                    parse_ical_datetime(tr.end.as_deref()?)?,
+                ))
+            });
+
             let mut responses = Vec::new();
             for obj in &objs {
-                let matches = ICalendar::parse(&obj.data).is_ok_and(|cal| {
-                    cal.matches_time_range(filter.component.as_deref(), start, end)
+                if let Ok(cal) = ICalendar::parse(&obj.data) {
+                    let matches = cal.matches_time_range(filter.component.as_deref(), start, end)
                         && cal_matches_prop_filters(
                             &cal,
                             filter.component.as_deref(),
                             &filter.prop_filters,
-                        )
-                });
-                if matches {
-                    responses.push(props::object_response(
-                        base, username, col.kind, &col.slug, obj, &prop_req,
-                    ));
+                        );
+                    if matches {
+                        let transformed = if let Some((es, ee)) = expand_bounds {
+                            Some(cal.expand_for_range(es, ee).to_ical_string())
+                        } else if let Some((ls, le)) = limit_rec_bounds {
+                            Some(cal.limit_recurrence_set(ls, le).to_ical_string())
+                        } else {
+                            None
+                        };
+                        responses.push(props::object_response_full(
+                            base,
+                            username,
+                            col.kind,
+                            &col.slug,
+                            obj,
+                            transformed.as_deref(),
+                            &[],
+                            &prop_req,
+                        ));
+                    }
                 }
             }
             multistatus_response(&Multistatus::new(responses))
@@ -795,6 +1074,8 @@ async fn handle_report<S: DavStore>(
             let ms = Multistatus::new(responses).with_sync_token(format_sync_token(current_rev));
             multistatus_response(&ms)
         }
+        ReportRequest::PrincipalPropertySearch { .. }
+        | ReportRequest::PrincipalSearchPropertySet => Err(ServerError::MethodNotAllowed),
     }
 }
 
@@ -857,6 +1138,14 @@ async fn object_handler<S: DavStore, A: DavAuthBackend>(
     let actor = authenticate_principal(&state, &headers).await?;
     let owner = state.store.get_principal_by_username(&username).await?;
     let col = state.store.get_collection(owner.id, kind, &slug).await?;
+    let base = state.config.base_path.trim_end_matches('/');
+    let col_path = format!(
+        "{base}/{}/{}/{}/",
+        kind.path_segment(),
+        owner.username,
+        col.slug
+    );
+    let obj_path = format!("{col_path}{object_name}");
 
     match method.as_str() {
         "GET" | "HEAD" => {
@@ -874,27 +1163,53 @@ async fn object_handler<S: DavStore, A: DavAuthBackend>(
             if let Ok(et) = HeaderValue::from_str(&obj.etag) {
                 resp.headers_mut().insert(header::ETAG, et);
             }
+            if kind == CollectionKind::Calendar {
+                if let Ok(cal) = ICalendar::parse(&obj.data) {
+                    if cal.organizer().is_some() {
+                        if let Ok(st) = HeaderValue::from_str(&compute_schedule_tag(&obj.data)) {
+                            resp.headers_mut().insert("Schedule-Tag", st);
+                        }
+                    }
+                }
+            }
             Ok(resp)
         }
         "PUT" => {
             ensure_privilege(&state.store, col.id, actor.id, AclPrivilege::WriteContent).await?;
+            ensure_not_locked(&state.store, &obj_path, &col_path, &headers).await?;
+
+            // Enforce RFC 6638 If-Schedule-Tag-Match precondition if present.
+            if let Some(expected_st) = headers
+                .get("If-Schedule-Tag-Match")
+                .and_then(|v| v.to_str().ok())
+            {
+                let existing = state.store.get_object(col.id, &object_name).await?;
+                let actual_st = compute_schedule_tag(&existing.data);
+                if expected_st.trim().trim_matches('"') != actual_st.trim().trim_matches('"') {
+                    return Err(ServerError::PreconditionFailed);
+                }
+            }
+
             let text = std::str::from_utf8(&body)
                 .map_err(|e| ServerError::BadRequest(format!("invalid UTF-8 body: {e}")))?
                 .to_owned();
 
+            let mut parsed_cal: Option<ICalendar> = None;
             let (uid, content_type, summary, component_kind, dtstart, dtend) = match kind {
                 CollectionKind::Calendar => {
                     let cal = ICalendar::parse(&text)
                         .map_err(|e| ServerError::BadRequest(format!("invalid iCalendar: {e}")))?;
                     let uid = cal.uid().unwrap_or(&object_name).to_owned();
-                    (
+                    let tuple = (
                         uid,
                         "text/calendar; charset=utf-8".to_owned(),
                         cal.summary().map(str::to_owned),
                         cal.primary_component_kind().map(str::to_owned),
                         cal.dtstart_utc(),
                         cal.dtend_utc(),
-                    )
+                    );
+                    parsed_cal = Some(cal);
+                    tuple
                 }
                 CollectionKind::Addressbook => {
                     let card = VCard::parse(&text)
@@ -933,7 +1248,7 @@ async fn object_handler<S: DavStore, A: DavAuthBackend>(
                         href_name: object_name,
                         uid,
                         content_type,
-                        data: text,
+                        data: text.clone(),
                         summary,
                         component_kind,
                         dtstart,
@@ -943,6 +1258,15 @@ async fn object_handler<S: DavStore, A: DavAuthBackend>(
                 )
                 .await?;
 
+            // RFC 6638 Implicit Auto-Scheduling on PUT of a scheduled VEVENT.
+            let mut schedule_tag_out: Option<String> = None;
+            if let Some(ref cal) = parsed_cal {
+                if cal.organizer().is_some() && !cal.attendees().is_empty() {
+                    schedule_tag_out = Some(compute_schedule_tag(&text));
+                    run_implicit_scheduling_on_put(&state, &actor, cal).await;
+                }
+            }
+
             let (status, etag) = match outcome {
                 PutOutcome::Created(obj) => (StatusCode::CREATED, obj.etag),
                 PutOutcome::Updated(obj) => (StatusCode::NO_CONTENT, obj.etag),
@@ -951,16 +1275,106 @@ async fn object_handler<S: DavStore, A: DavAuthBackend>(
             if let Ok(et) = HeaderValue::from_str(&etag) {
                 resp.headers_mut().insert(header::ETAG, et);
             }
+            if let Some(st) = schedule_tag_out {
+                if let Ok(hv) = HeaderValue::from_str(&st) {
+                    resp.headers_mut().insert("Schedule-Tag", hv);
+                }
+            }
             Ok(resp)
         }
         "DELETE" => {
             ensure_privilege(&state.store, col.id, actor.id, AclPrivilege::Unbind).await?;
+            ensure_not_locked(&state.store, &obj_path, &col_path, &headers).await?;
+            let existing_cal = if kind == CollectionKind::Calendar {
+                state
+                    .store
+                    .get_object(col.id, &object_name)
+                    .await
+                    .ok()
+                    .and_then(|o| ICalendar::parse(&o.data).ok())
+            } else {
+                None
+            };
             let if_match = headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok());
             state
                 .store
                 .delete_object(col.id, &object_name, if_match)
                 .await?;
+            if let Some(ref cal) = existing_cal {
+                if cal.organizer().is_some() && !cal.attendees().is_empty() {
+                    run_implicit_scheduling_on_delete(&state, &actor, cal).await;
+                }
+            }
             Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        "COPY" | "MOVE" => {
+            let is_move = method.as_str() == "MOVE";
+            ensure_privilege(&state.store, col.id, actor.id, AclPrivilege::Read).await?;
+            if is_move {
+                ensure_privilege(&state.store, col.id, actor.id, AclPrivilege::Unbind).await?;
+                ensure_not_locked(&state.store, &obj_path, &col_path, &headers).await?;
+            }
+            let dest_raw = headers
+                .get("Destination")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| ServerError::BadRequest("missing Destination header".into()))?;
+            let (dst_kind, dst_user, dst_slug, dst_href) =
+                parse_destination_object(dest_raw, base)?;
+            if dst_kind != kind {
+                return Err(ServerError::Conflict(
+                    "cannot copy/move between calendar and addressbook collections".into(),
+                ));
+            }
+            let dst_owner = state.store.get_principal_by_username(&dst_user).await?;
+            let dst_col = state
+                .store
+                .get_collection(dst_owner.id, dst_kind, &dst_slug)
+                .await?;
+            ensure_privilege(
+                &state.store,
+                dst_col.id,
+                actor.id,
+                AclPrivilege::WriteContent,
+            )
+            .await?;
+            let dst_col_path = format!(
+                "{base}/{}/{}/{}/",
+                dst_kind.path_segment(),
+                dst_owner.username,
+                dst_col.slug
+            );
+            let dst_obj_path = format!("{dst_col_path}{dst_href}");
+            ensure_not_locked(&state.store, &dst_obj_path, &dst_col_path, &headers).await?;
+
+            let overwrite = !headers
+                .get("Overwrite")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("F"));
+
+            let outcome = if is_move {
+                state
+                    .store
+                    .move_object(col.id, &object_name, dst_col.id, &dst_href, overwrite)
+                    .await?
+            } else {
+                state
+                    .store
+                    .copy_object(col.id, &object_name, dst_col.id, &dst_href, overwrite)
+                    .await?
+            };
+            let status = match outcome {
+                PutOutcome::Created(_) => StatusCode::CREATED,
+                PutOutcome::Updated(_) => StatusCode::NO_CONTENT,
+            };
+            Ok(status.into_response())
+        }
+        "LOCK" => {
+            ensure_privilege(&state.store, col.id, actor.id, AclPrivilege::Write).await?;
+            handle_lock(&state.store, &obj_path, &actor, &headers, &body).await
+        }
+        "UNLOCK" => {
+            ensure_privilege(&state.store, col.id, actor.id, AclPrivilege::Write).await?;
+            handle_unlock(&state.store, &headers).await
         }
         _ => Err(ServerError::MethodNotAllowed),
     }
@@ -1139,11 +1553,31 @@ pub async fn schedule_outbox<S: DavStore, A: DavAuthBackend>(
             for recip_raw in recipients {
                 let email = strip_mailto(&recip_raw);
                 let Ok(target_principal) = state.store.get_principal_by_email(email).await else {
-                    results.push(ScheduleRecipientResponse {
-                        recipient_href: recip_raw,
-                        request_status: "3.7;Invalid Calendar User".into(),
-                        calendar_data: None,
-                    });
+                    if is_freebusy {
+                        results.push(ScheduleRecipientResponse {
+                            recipient_href: recip_raw,
+                            request_status: "3.7;Invalid Calendar User".into(),
+                            calendar_data: None,
+                        });
+                    } else {
+                        let imip_msg = ImipMessage {
+                            sender: strip_mailto(&sender).to_owned(),
+                            recipient: email.to_owned(),
+                            method: itip_method.clone(),
+                            uid: uid.clone(),
+                            summary: cal.summary().map(str::to_owned),
+                            ical_data: text.clone(),
+                        };
+                        let status = match state.imip.send_itip(imip_msg).await {
+                            Ok(()) => "2.0;Success".into(),
+                            Err(_) => "3.7;Invalid Calendar User".into(),
+                        };
+                        results.push(ScheduleRecipientResponse {
+                            recipient_href: recip_raw,
+                            request_status: status,
+                            calendar_data: None,
+                        });
+                    }
                     continue;
                 };
 
@@ -1223,5 +1657,384 @@ fn strip_mailto(raw: &str) -> &str {
         &trimmed[7..]
     } else {
         trimmed
+    }
+}
+
+async fn build_collection_aces<S: DavStore>(
+    store: &S,
+    base: &str,
+    owner: &Principal,
+    collection_id: Uuid,
+) -> Result<Vec<AceXml>, ServerError> {
+    let mut aces = vec![AceXml {
+        principal_href: format!("{base}/principals/{}/", owner.username),
+        privileges: vec!["all".into()],
+        protected: true,
+    }];
+    for entry in store.get_acls(collection_id).await? {
+        if let Ok(grantee) = store.get_principal_by_id(entry.grantee_principal_id).await {
+            aces.push(AceXml {
+                principal_href: format!("{base}/principals/{}/", grantee.username),
+                privileges: entry
+                    .privileges
+                    .iter()
+                    .map(|p| p.as_dav_name().to_owned())
+                    .collect(),
+                protected: false,
+            });
+        }
+    }
+    Ok(aces)
+}
+
+fn extract_principal_username_from_href(href: &str) -> Option<&str> {
+    let trimmed = href.trim().trim_end_matches('/');
+    let (_, rest) = trimmed.rsplit_once("/principals/")?;
+    if rest.is_empty() || rest.contains('/') {
+        None
+    } else {
+        Some(rest)
+    }
+}
+
+fn parse_destination_object(
+    dest_raw: &str,
+    base: &str,
+) -> Result<(CollectionKind, String, String, String), ServerError> {
+    let path = if let Some(idx) = dest_raw.find("://") {
+        let after_scheme = &dest_raw[idx + 3..];
+        after_scheme
+            .find('/')
+            .map_or("", |slash| &after_scheme[slash..])
+    } else {
+        dest_raw
+    };
+    let stripped = path
+        .trim()
+        .strip_prefix(base)
+        .unwrap_or(path.trim())
+        .trim_start_matches('/');
+    let parts: Vec<&str> = stripped.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() != 4 {
+        return Err(ServerError::BadRequest(format!(
+            "invalid Destination path: {dest_raw}"
+        )));
+    }
+    let kind = match parts[0] {
+        "calendars" => CollectionKind::Calendar,
+        "addressbooks" => CollectionKind::Addressbook,
+        _ => {
+            return Err(ServerError::BadRequest(format!(
+                "unsupported Destination collection kind: {}",
+                parts[0]
+            )));
+        }
+    };
+    Ok((
+        kind,
+        parts[1].to_owned(),
+        parts[2].to_owned(),
+        parts[3].to_owned(),
+    ))
+}
+
+fn extract_lock_tokens_from_if(headers: &HeaderMap) -> Vec<String> {
+    let Some(raw) = headers.get("If").and_then(|v| v.to_str().ok()) else {
+        return Vec::new();
+    };
+    let mut tokens = Vec::new();
+    let mut rest = raw;
+    while let Some(start) = rest.find('<') {
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('>') {
+            let tok = after[..end].trim();
+            if tok.starts_with("opaquelocktoken:") {
+                tokens.push(tok.to_owned());
+            }
+            rest = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
+    tokens
+}
+
+fn parse_lock_timeout_secs(headers: &HeaderMap) -> i64 {
+    let Some(raw) = headers.get("Timeout").and_then(|v| v.to_str().ok()) else {
+        return 3600;
+    };
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if let Some(secs_str) = trimmed
+            .strip_prefix("Second-")
+            .or_else(|| trimmed.strip_prefix("second-"))
+        {
+            if let Ok(secs) = secs_str.trim().parse::<i64>() {
+                return secs.clamp(60, 86_400);
+            }
+        }
+    }
+    3600
+}
+
+async fn ensure_not_locked<S: DavStore>(
+    store: &S,
+    obj_path: &str,
+    col_path: &str,
+    headers: &HeaderMap,
+) -> Result<(), ServerError> {
+    let mut active = store.get_locks(obj_path).await?;
+    active.extend(store.get_locks(col_path).await?);
+    if active.is_empty() {
+        return Ok(());
+    }
+    let supplied = extract_lock_tokens_from_if(headers);
+    if active
+        .iter()
+        .any(|l| supplied.iter().any(|t| t == &l.token))
+    {
+        Ok(())
+    } else {
+        Err(ServerError::Locked)
+    }
+}
+
+async fn handle_lock<S: DavStore>(
+    store: &S,
+    resource_path: &str,
+    actor: &Principal,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Response, ServerError> {
+    let timeout_secs = parse_lock_timeout_secs(headers);
+    let expires_at = Utc::now() + ChronoDuration::seconds(timeout_secs);
+
+    let lock = if body.iter().all(u8::is_ascii_whitespace) {
+        let tokens = extract_lock_tokens_from_if(headers);
+        let tok = tokens.first().ok_or_else(|| {
+            ServerError::BadRequest("LOCK refresh requires If header with lock token".into())
+        })?;
+        store.refresh_lock(tok, expires_at).await?
+    } else {
+        let req = parse_lockinfo(body)?;
+        let scope = match req.scope {
+            XmlLockScope::Exclusive => LockScope::Exclusive,
+            XmlLockScope::Shared => LockScope::Shared,
+        };
+        let depth = headers
+            .get("Depth")
+            .and_then(|v| v.to_str().ok())
+            .map_or_else(|| "0".into(), |s| s.trim().to_owned());
+        store
+            .create_lock(NewLock {
+                resource_path: resource_path.to_owned(),
+                owner_principal_id: actor.id,
+                owner_label: req
+                    .owner
+                    .or_else(|| Some(format!("mailto:{}", actor.email))),
+                scope,
+                depth,
+                expires_at,
+            })
+            .await?
+    };
+
+    let active_xml = ActiveLockXml {
+        scope_exclusive: lock.scope == LockScope::Exclusive,
+        depth: lock.depth.clone(),
+        owner: lock.owner_label.clone(),
+        timeout_seconds: u64::try_from(timeout_secs).unwrap_or(3600),
+        token: lock.token.clone(),
+    };
+    let xml = serialize_lock_prop(&active_xml)?;
+    let mut resp = (StatusCode::OK, xml).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/xml; charset=utf-8"),
+    );
+    if let Ok(hv) = HeaderValue::from_str(&format!("<{}>", lock.token)) {
+        resp.headers_mut().insert("Lock-Token", hv);
+    }
+    Ok(resp)
+}
+
+async fn handle_unlock<S: DavStore>(
+    store: &S,
+    headers: &HeaderMap,
+) -> Result<Response, ServerError> {
+    let raw = headers
+        .get("Lock-Token")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ServerError::BadRequest("UNLOCK requires Lock-Token header".into()))?;
+    let token = raw
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim();
+    store.delete_lock(token).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn run_implicit_scheduling_on_put<S: DavStore, A: DavAuthBackend>(
+    state: &AppState<S, A>,
+    actor: &Principal,
+    cal: &ICalendar,
+) {
+    let Some(org_raw) = cal.organizer() else {
+        return;
+    };
+    let org_email = strip_mailto(org_raw);
+    let uid = cal.uid().unwrap_or("unknown").to_owned();
+
+    if org_email.eq_ignore_ascii_case(&actor.email) {
+        // Organizer created/updated event -> send iTIP REQUEST to all attendees.
+        let itip_data = cal.with_method("REQUEST").to_ical_string();
+        for att_raw in cal.attendees() {
+            let att_email = strip_mailto(att_raw);
+            if att_email.eq_ignore_ascii_case(&actor.email) {
+                continue;
+            }
+            if let Ok(target) = state.store.get_principal_by_email(att_email).await {
+                let _ = state
+                    .store
+                    .create_schedule_message(NewScheduleMessage {
+                        principal_id: target.id,
+                        box_kind: ScheduleBoxKind::Inbox,
+                        sender: format!("mailto:{}", actor.email),
+                        recipient: format!("mailto:{att_email}"),
+                        method: "REQUEST".into(),
+                        uid: uid.clone(),
+                        data: itip_data.clone(),
+                    })
+                    .await;
+            } else {
+                let _ = state
+                    .imip
+                    .send_itip(ImipMessage {
+                        sender: actor.email.clone(),
+                        recipient: att_email.to_owned(),
+                        method: "REQUEST".into(),
+                        uid: uid.clone(),
+                        summary: cal.summary().map(str::to_owned),
+                        ical_data: itip_data.clone(),
+                    })
+                    .await;
+            }
+        }
+    } else if let Some(partstat) = cal.attendee_partstat(&actor.email) {
+        // Attendee updated their PARTSTAT -> deliver iTIP REPLY to organizer & update organizer's event!
+        let itip_data = cal.with_method("REPLY").to_ical_string();
+        if let Ok(org_principal) = state.store.get_principal_by_email(org_email).await {
+            let _ = state
+                .store
+                .create_schedule_message(NewScheduleMessage {
+                    principal_id: org_principal.id,
+                    box_kind: ScheduleBoxKind::Inbox,
+                    sender: format!("mailto:{}", actor.email),
+                    recipient: format!("mailto:{org_email}"),
+                    method: "REPLY".into(),
+                    uid: uid.clone(),
+                    data: itip_data,
+                })
+                .await;
+
+            // Propagate PARTSTAT directly into organizer's calendar object matching UID.
+            if let Ok(org_cals) = state
+                .store
+                .list_collections(org_principal.id, CollectionKind::Calendar)
+                .await
+            {
+                for org_col in org_cals {
+                    if let Ok(Some(org_obj)) =
+                        state.store.find_object_by_uid(org_col.id, &uid).await
+                    {
+                        if let Ok(mut org_cal) = ICalendar::parse(&org_obj.data) {
+                            if org_cal.update_attendee_partstat(&actor.email, &partstat) {
+                                let updated_data = org_cal.to_ical_string();
+                                let _ = state
+                                    .store
+                                    .put_object(
+                                        NewObject {
+                                            collection_id: org_col.id,
+                                            href_name: org_obj.href_name,
+                                            uid: org_obj.uid,
+                                            content_type: org_obj.content_type,
+                                            data: updated_data,
+                                            summary: org_obj.summary,
+                                            component_kind: org_obj.component_kind,
+                                            dtstart: org_obj.dtstart,
+                                            dtend: org_obj.dtend,
+                                        },
+                                        PutCondition::None,
+                                    )
+                                    .await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let _ = state
+                .imip
+                .send_itip(ImipMessage {
+                    sender: actor.email.clone(),
+                    recipient: org_email.to_owned(),
+                    method: "REPLY".into(),
+                    uid,
+                    summary: cal.summary().map(str::to_owned),
+                    ical_data: itip_data,
+                })
+                .await;
+        }
+    }
+}
+
+async fn run_implicit_scheduling_on_delete<S: DavStore, A: DavAuthBackend>(
+    state: &AppState<S, A>,
+    actor: &Principal,
+    cal: &ICalendar,
+) {
+    let Some(org_raw) = cal.organizer() else {
+        return;
+    };
+    let org_email = strip_mailto(org_raw);
+    if !org_email.eq_ignore_ascii_case(&actor.email) {
+        return;
+    }
+    let uid = cal.uid().unwrap_or("unknown").to_owned();
+    let itip_data = cal.with_method("CANCEL").to_ical_string();
+
+    for att_raw in cal.attendees() {
+        let att_email = strip_mailto(att_raw);
+        if att_email.eq_ignore_ascii_case(&actor.email) {
+            continue;
+        }
+        if let Ok(target) = state.store.get_principal_by_email(att_email).await {
+            let _ = state
+                .store
+                .create_schedule_message(NewScheduleMessage {
+                    principal_id: target.id,
+                    box_kind: ScheduleBoxKind::Inbox,
+                    sender: format!("mailto:{}", actor.email),
+                    recipient: format!("mailto:{att_email}"),
+                    method: "CANCEL".into(),
+                    uid: uid.clone(),
+                    data: itip_data.clone(),
+                })
+                .await;
+        } else {
+            let _ = state
+                .imip
+                .send_itip(ImipMessage {
+                    sender: actor.email.clone(),
+                    recipient: att_email.to_owned(),
+                    method: "CANCEL".into(),
+                    uid: uid.clone(),
+                    summary: cal.summary().map(str::to_owned),
+                    ical_data: itip_data.clone(),
+                })
+                .await;
+        }
     }
 }

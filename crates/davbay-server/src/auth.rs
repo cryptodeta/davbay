@@ -7,7 +7,11 @@ use async_trait::async_trait;
 use axum::http::{header, HeaderMap};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Row};
 use thiserror::Error;
+use uuid::Uuid;
 
 /// Credentials extracted from an HTTP `Authorization` header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,4 +193,212 @@ pub fn parse_authorization_header(headers: &HeaderMap) -> Option<AuthCredentials
         }
     }
     None
+}
+
+/// Compute the SHA-256 hex digest of a Bearer or app-password token for storage in `dav_auth_tokens`.
+pub fn hash_bearer_token(raw_token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(raw_token.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Production PostgreSQL-backed authentication backend verifying Argon2id password hashes
+/// stored in `dav_principals.password_hash` and SHA-256 hashed Bearer / app-password tokens
+/// stored in `dav_auth_tokens` (supporting expiration and revocation).
+#[derive(Debug, Clone)]
+pub struct PgAuthBackend {
+    pool: PgPool,
+}
+
+impl PgAuthBackend {
+    /// Create a new `PgAuthBackend` sharing an existing `sqlx::PgPool`.
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    /// Hash `plaintext_password` with Argon2id and store it on `dav_principals.password_hash`.
+    pub async fn set_user_password(
+        &self,
+        username: &str,
+        plaintext_password: &str,
+    ) -> Result<(), AuthError> {
+        let phc = hash_password_argon2id(plaintext_password)?;
+        let res = sqlx::query("UPDATE dav_principals SET password_hash = $2 WHERE username = $1")
+            .bind(username)
+            .bind(&phc)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AuthError::Backend(e.to_string()))?;
+        if res.rows_affected() == 0 {
+            return Err(AuthError::Backend(format!(
+                "principal not found: {username}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Issue a new SHA-256 hashed Bearer / app-password token for `principal_id`.
+    pub async fn create_bearer_token(
+        &self,
+        principal_id: Uuid,
+        raw_token: &str,
+        label: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<Uuid, AuthError> {
+        let id = Uuid::new_v4();
+        let token_hash = hash_bearer_token(raw_token);
+        sqlx::query(
+            "INSERT INTO dav_auth_tokens (id, principal_id, token_hash, label, expires_at)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(id)
+        .bind(principal_id)
+        .bind(&token_hash)
+        .bind(label)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AuthError::Backend(e.to_string()))?;
+        Ok(id)
+    }
+
+    /// Revoke an existing Bearer / app-password token by its ID.
+    pub async fn revoke_bearer_token(&self, token_id: Uuid) -> Result<(), AuthError> {
+        sqlx::query("UPDATE dav_auth_tokens SET revoked_at = NOW() WHERE id = $1")
+            .bind(token_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AuthError::Backend(e.to_string()))?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl DavAuthBackend for PgAuthBackend {
+    async fn authenticate(&self, creds: AuthCredentials) -> Result<Option<String>, AuthError> {
+        match creds {
+            AuthCredentials::Basic { username, password } => {
+                let row =
+                    sqlx::query("SELECT password_hash FROM dav_principals WHERE username = $1")
+                        .bind(&username)
+                        .fetch_optional(&self.pool)
+                        .await
+                        .map_err(|e| AuthError::Backend(e.to_string()))?;
+
+                let Some(row) = row else {
+                    return Ok(None);
+                };
+                let hash: Option<String> = row
+                    .try_get("password_hash")
+                    .map_err(|e| AuthError::Backend(e.to_string()))?;
+                if let Some(phc) = hash {
+                    if verify_password_argon2id(&password, &phc) {
+                        return Ok(Some(username));
+                    }
+                }
+                // Also allow Basic app-password authentication where password is a valid token.
+                let token_hash = hash_bearer_token(&password);
+                let token_row = sqlx::query(
+                    "SELECT p.username
+                     FROM dav_auth_tokens t
+                     JOIN dav_principals p ON p.id = t.principal_id
+                     WHERE p.username = $1
+                       AND t.token_hash = $2
+                       AND t.revoked_at IS NULL
+                       AND (t.expires_at IS NULL OR t.expires_at > NOW())",
+                )
+                .bind(&username)
+                .bind(&token_hash)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| AuthError::Backend(e.to_string()))?;
+                Ok(token_row.and_then(|r| r.try_get("username").ok()))
+            }
+            AuthCredentials::Bearer { token } => {
+                let token_hash = hash_bearer_token(&token);
+                let row = sqlx::query(
+                    "SELECT p.username
+                     FROM dav_auth_tokens t
+                     JOIN dav_principals p ON p.id = t.principal_id
+                     WHERE t.token_hash = $1
+                       AND t.revoked_at IS NULL
+                       AND (t.expires_at IS NULL OR t.expires_at > NOW())",
+                )
+                .bind(&token_hash)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| AuthError::Backend(e.to_string()))?;
+                Ok(row.and_then(|r| r.try_get("username").ok()))
+            }
+        }
+    }
+}
+
+/// Chains a primary authentication backend (e.g. `PgAuthBackend`) with a fallback
+/// backend (e.g. `StaticAuthenticator` for config-bootstrapped accounts/tokens).
+#[derive(Debug, Clone)]
+pub struct CompositeAuthBackend<A, B> {
+    primary: A,
+    fallback: B,
+}
+
+impl<A, B> CompositeAuthBackend<A, B> {
+    /// Create a composite backend that checks `primary` first, then `fallback`.
+    pub fn new(primary: A, fallback: B) -> Self {
+        Self { primary, fallback }
+    }
+}
+
+#[async_trait]
+impl<A: DavAuthBackend, B: DavAuthBackend> DavAuthBackend for CompositeAuthBackend<A, B> {
+    async fn authenticate(&self, creds: AuthCredentials) -> Result<Option<String>, AuthError> {
+        if let Some(user) = self.primary.authenticate(creds.clone()).await? {
+            return Ok(Some(user));
+        }
+        self.fallback.authenticate(creds).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn argon2id_and_bearer_token_hashing_work() {
+        let auth = StaticAuthenticator::new()
+            .with_argon2_user("alice", "s3cret-pass")
+            .expect("argon2 hash")
+            .with_bearer_token("tok-123", "alice");
+
+        let ok_basic = auth
+            .authenticate(AuthCredentials::Basic {
+                username: "alice".into(),
+                password: "s3cret-pass".into(),
+            })
+            .await
+            .expect("auth");
+        assert_eq!(ok_basic.as_deref(), Some("alice"));
+
+        let bad_basic = auth
+            .authenticate(AuthCredentials::Basic {
+                username: "alice".into(),
+                password: "wrong".into(),
+            })
+            .await
+            .expect("auth");
+        assert!(bad_basic.is_none());
+
+        let ok_bearer = auth
+            .authenticate(AuthCredentials::Bearer {
+                token: "tok-123".into(),
+            })
+            .await
+            .expect("auth");
+        assert_eq!(ok_bearer.as_deref(), Some("alice"));
+
+        let h1 = hash_bearer_token("app-pass-xyz");
+        let h2 = hash_bearer_token("app-pass-xyz");
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 64);
+    }
 }

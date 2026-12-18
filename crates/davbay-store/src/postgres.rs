@@ -8,9 +8,10 @@ use uuid::Uuid;
 
 use crate::error::StoreError;
 use crate::models::{
-    compute_etag, AclEntry, AclPrivilege, Collection, CollectionKind, CollectionPatch, DavObject,
-    NewCollection, NewObject, NewPrincipal, NewScheduleMessage, Principal, PutCondition,
-    PutOutcome, ScheduleBoxKind, ScheduleMessage, SyncChange,
+    compute_etag, AclEntry, AclPrivilege, Collection, CollectionKind, CollectionPatch, DavLock,
+    DavObject, DelegatedCollection, LockScope, NewCollection, NewLock, NewObject, NewPrincipal,
+    NewScheduleMessage, Principal, PutCondition, PutOutcome, ScheduleBoxKind, ScheduleMessage,
+    SyncChange,
 };
 use crate::trait_def::DavStore;
 
@@ -46,8 +47,12 @@ impl PgDavStore {
         sqlx::raw_sql(crate::INITIAL_MIGRATION_SQL)
             .execute(&self.pool)
             .await
+            .map_err(|e| StoreError::Internal(format!("migration 0001 failed: {e}")))?;
+        sqlx::raw_sql(crate::SECOND_MIGRATION_SQL)
+            .execute(&self.pool)
+            .await
             .map(|_| ())
-            .map_err(|e| StoreError::Internal(format!("migration failed: {e}")))
+            .map_err(|e| StoreError::Internal(format!("migration 0002 failed: {e}")))
     }
 }
 
@@ -216,6 +221,21 @@ impl DavStore for PgDavStore {
         row_to_principal(&row)
     }
 
+    async fn search_principals(&self, query: &str) -> Result<Vec<Principal>, StoreError> {
+        let pattern = format!("%{}%", query.trim());
+        let rows = sqlx::query(
+            "SELECT id, username, display_name, email, created_at
+             FROM dav_principals
+             WHERE username ILIKE $1 OR display_name ILIKE $1 OR email ILIKE $1
+             ORDER BY username ASC",
+        )
+        .bind(&pattern)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        rows.iter().map(row_to_principal).collect()
+    }
+
     async fn list_principals(&self) -> Result<Vec<Principal>, StoreError> {
         let rows = sqlx::query(
             "SELECT id, username, display_name, email, created_at
@@ -367,6 +387,83 @@ impl DavStore for PgDavStore {
         .await
         .map_err(map_sqlx_err)?;
         row_to_object(&row)
+    }
+
+    async fn find_object_by_uid(
+        &self,
+        collection_id: Uuid,
+        uid: &str,
+    ) -> Result<Option<DavObject>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, collection_id, href_name, uid, content_type, etag, data,
+                    summary, component_kind, dtstart, dtend, created_at, updated_at
+             FROM dav_objects
+             WHERE collection_id = $1 AND uid = $2
+             LIMIT 1",
+        )
+        .bind(collection_id)
+        .bind(uid)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        row.as_ref().map(row_to_object).transpose()
+    }
+
+    async fn copy_object(
+        &self,
+        src_collection_id: Uuid,
+        src_href: &str,
+        dst_collection_id: Uuid,
+        dst_href: &str,
+        overwrite: bool,
+    ) -> Result<PutOutcome, StoreError> {
+        let src = self.get_object(src_collection_id, src_href).await?;
+        let cond = if overwrite {
+            PutCondition::None
+        } else {
+            PutCondition::IfNoneMatchAny
+        };
+        self.put_object(
+            NewObject {
+                collection_id: dst_collection_id,
+                href_name: dst_href.to_owned(),
+                uid: src.uid,
+                content_type: src.content_type,
+                data: src.data,
+                summary: src.summary,
+                component_kind: src.component_kind,
+                dtstart: src.dtstart,
+                dtend: src.dtend,
+            },
+            cond,
+        )
+        .await
+    }
+
+    async fn move_object(
+        &self,
+        src_collection_id: Uuid,
+        src_href: &str,
+        dst_collection_id: Uuid,
+        dst_href: &str,
+        overwrite: bool,
+    ) -> Result<PutOutcome, StoreError> {
+        if src_collection_id == dst_collection_id && src_href == dst_href {
+            let obj = self.get_object(src_collection_id, src_href).await?;
+            return Ok(PutOutcome::Updated(obj));
+        }
+        let outcome = self
+            .copy_object(
+                src_collection_id,
+                src_href,
+                dst_collection_id,
+                dst_href,
+                overwrite,
+            )
+            .await?;
+        self.delete_object(src_collection_id, src_href, None)
+            .await?;
+        Ok(outcome)
     }
 
     async fn list_objects(&self, collection_id: Uuid) -> Result<Vec<DavObject>, StoreError> {
@@ -690,6 +787,95 @@ impl DavStore for PgDavStore {
         Ok(())
     }
 
+    async fn replace_acls(
+        &self,
+        collection_id: Uuid,
+        entries: Vec<AclEntry>,
+    ) -> Result<Vec<AclEntry>, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        sqlx::query("DELETE FROM dav_acls WHERE collection_id = $1")
+            .bind(collection_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        let mut out = Vec::new();
+        for entry in entries {
+            if entry.privileges.is_empty() {
+                continue;
+            }
+            let priv_strs: Vec<String> = entry
+                .privileges
+                .iter()
+                .map(|p| p.as_dav_name().to_owned())
+                .collect();
+            sqlx::query(
+                "INSERT INTO dav_acls (collection_id, grantee_principal_id, privileges)
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(collection_id)
+            .bind(entry.grantee_principal_id)
+            .bind(&priv_strs)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+            out.push(AclEntry {
+                collection_id,
+                grantee_principal_id: entry.grantee_principal_id,
+                privileges: entry.privileges,
+            });
+        }
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(out)
+    }
+
+    async fn list_delegated_collections(
+        &self,
+        grantee_principal_id: Uuid,
+    ) -> Result<Vec<DelegatedCollection>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT c.id, c.owner_id, c.kind, c.slug, c.display_name, c.description, c.color,
+                    c.supported_components, c.ctag, c.sync_token, c.created_at, c.updated_at,
+                    p.id AS p_id, p.username AS p_username, p.display_name AS p_display_name,
+                    p.email AS p_email, p.created_at AS p_created_at,
+                    a.privileges
+             FROM dav_acls a
+             JOIN dav_collections c ON c.id = a.collection_id
+             JOIN dav_principals p ON p.id = c.owner_id
+             WHERE a.grantee_principal_id = $1 AND c.owner_id <> $1
+             ORDER BY p.username ASC, c.slug ASC",
+        )
+        .bind(grantee_principal_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let mut out = Vec::new();
+        for row in &rows {
+            let collection = row_to_collection(row)?;
+            let owner = Principal {
+                id: row.try_get("p_id").map_err(map_sqlx_err)?,
+                username: row.try_get("p_username").map_err(map_sqlx_err)?,
+                display_name: row.try_get("p_display_name").map_err(map_sqlx_err)?,
+                email: row.try_get("p_email").map_err(map_sqlx_err)?,
+                created_at: row.try_get("p_created_at").map_err(map_sqlx_err)?,
+            };
+            let raw_privs: Vec<String> = row.try_get("privileges").map_err(map_sqlx_err)?;
+            let privileges: Vec<AclPrivilege> = raw_privs
+                .iter()
+                .filter_map(|s| AclPrivilege::from_dav_name(s))
+                .collect();
+            if !privileges.is_empty() {
+                out.push(DelegatedCollection {
+                    collection,
+                    owner,
+                    privileges,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     async fn get_acls(&self, collection_id: Uuid) -> Result<Vec<AclEntry>, StoreError> {
         let rows = sqlx::query(
             "SELECT grantee_principal_id, privileges FROM dav_acls WHERE collection_id = $1",
@@ -840,6 +1026,111 @@ impl DavStore for PgDavStore {
         }
         Ok(())
     }
+
+    async fn create_lock(&self, lock: NewLock) -> Result<DavLock, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        sqlx::query("DELETE FROM dav_locks WHERE expires_at <= NOW()")
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        let existing = sqlx::query(
+            "SELECT scope FROM dav_locks WHERE resource_path = $1 AND expires_at > NOW()",
+        )
+        .bind(&lock.resource_path)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if !existing.is_empty() {
+            let has_exclusive = existing
+                .iter()
+                .any(|r| r.try_get::<String, _>("scope").ok().as_deref() == Some("exclusive"));
+            if lock.scope == LockScope::Exclusive || has_exclusive {
+                return Err(StoreError::Locked);
+            }
+        }
+
+        let token = format!("opaquelocktoken:{}", Uuid::new_v4());
+        let row = sqlx::query(
+            "INSERT INTO dav_locks
+                (token, resource_path, owner_principal_id, owner_label, scope, depth, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             RETURNING token, resource_path, owner_principal_id, owner_label, scope, depth, expires_at, created_at",
+        )
+        .bind(&token)
+        .bind(&lock.resource_path)
+        .bind(lock.owner_principal_id)
+        .bind(&lock.owner_label)
+        .bind(lock.scope.as_db_str())
+        .bind(&lock.depth)
+        .bind(lock.expires_at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        row_to_lock(&row)
+    }
+
+    async fn get_locks(&self, resource_path: &str) -> Result<Vec<DavLock>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT token, resource_path, owner_principal_id, owner_label, scope, depth, expires_at, created_at
+             FROM dav_locks
+             WHERE resource_path = $1 AND expires_at > NOW()",
+        )
+        .bind(resource_path)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        rows.iter().map(row_to_lock).collect()
+    }
+
+    async fn refresh_lock(
+        &self,
+        token: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<DavLock, StoreError> {
+        let row = sqlx::query(
+            "UPDATE dav_locks SET expires_at = $2
+             WHERE token = $1
+             RETURNING token, resource_path, owner_principal_id, owner_label, scope, depth, expires_at, created_at",
+        )
+        .bind(token)
+        .bind(expires_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        row_to_lock(&row)
+    }
+
+    async fn delete_lock(&self, token: &str) -> Result<(), StoreError> {
+        let res = sqlx::query("DELETE FROM dav_locks WHERE token = $1")
+            .bind(token)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+}
+
+fn row_to_lock(row: &sqlx::postgres::PgRow) -> Result<DavLock, StoreError> {
+    let scope_str: String = row.try_get("scope").map_err(map_sqlx_err)?;
+    let scope = LockScope::from_db_str(&scope_str)
+        .ok_or_else(|| StoreError::Internal(format!("invalid lock scope: {scope_str}")))?;
+    Ok(DavLock {
+        token: row.try_get("token").map_err(map_sqlx_err)?,
+        resource_path: row.try_get("resource_path").map_err(map_sqlx_err)?,
+        owner_principal_id: row.try_get("owner_principal_id").map_err(map_sqlx_err)?,
+        owner_label: row.try_get("owner_label").map_err(map_sqlx_err)?,
+        scope,
+        depth: row.try_get("depth").map_err(map_sqlx_err)?,
+        expires_at: row.try_get("expires_at").map_err(map_sqlx_err)?,
+        created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
+    })
 }
 
 #[allow(dead_code)]

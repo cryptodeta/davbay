@@ -6,6 +6,15 @@ use uuid::Uuid;
 /// Prefix used for RFC 6578 sync-token URIs emitted by `davbay`.
 pub const SYNC_TOKEN_PREFIX: &str = "urn:davbay:sync:";
 
+/// Compute a strong quoted SHA-256 RFC 6638 `Schedule-Tag` for a scheduled calendar object.
+pub fn compute_schedule_tag(data: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"schedule-tag:");
+    hasher.update(data.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!(r#""st-{}""#, &digest[..24])
+}
+
 /// Compute a strong quoted SHA-256 HTTP ETag for a resource payload.
 pub fn compute_etag(data: &str) -> String {
     let mut hasher = Sha256::new();
@@ -197,6 +206,7 @@ pub enum AclPrivilege {
     Bind,
     Unbind,
     ReadAcl,
+    WriteAcl,
     All,
 }
 
@@ -212,6 +222,7 @@ impl AclPrivilege {
             Self::Bind => "bind",
             Self::Unbind => "unbind",
             Self::ReadAcl => "read-acl",
+            Self::WriteAcl => "write-acl",
             Self::All => "all",
         }
     }
@@ -227,6 +238,7 @@ impl AclPrivilege {
             "bind" => Some(Self::Bind),
             "unbind" => Some(Self::Unbind),
             "read-acl" => Some(Self::ReadAcl),
+            "write-acl" => Some(Self::WriteAcl),
             "all" => Some(Self::All),
             _ => None,
         }
@@ -312,4 +324,63 @@ pub struct NewScheduleMessage {
     pub method: String,
     pub uid: String,
     pub data: String,
+}
+
+/// A collection delegated to a grantee principal via RFC 3744 ACLs (for Apple Calendar proxy).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegatedCollection {
+    pub collection: Collection,
+    pub owner: Principal,
+    pub privileges: Vec<AclPrivilege>,
+}
+
+/// WebDAV lock scope (RFC 4918 §6.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LockScope {
+    Exclusive,
+    Shared,
+}
+
+impl LockScope {
+    /// Return database string representation.
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Exclusive => "exclusive",
+            Self::Shared => "shared",
+        }
+    }
+
+    /// Parse database string representation.
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "exclusive" => Some(Self::Exclusive),
+            "shared" => Some(Self::Shared),
+            _ => None,
+        }
+    }
+}
+
+/// An active RFC 4918 WebDAV lock on a resource or collection path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DavLock {
+    pub token: String,
+    pub resource_path: String,
+    pub owner_principal_id: Uuid,
+    pub owner_label: Option<String>,
+    pub scope: LockScope,
+    pub depth: String,
+    pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Parameters for creating a new RFC 4918 WebDAV lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewLock {
+    pub resource_path: String,
+    pub owner_principal_id: Uuid,
+    pub owner_label: Option<String>,
+    pub scope: LockScope,
+    pub depth: String,
+    pub expires_at: DateTime<Utc>,
 }

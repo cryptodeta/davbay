@@ -30,6 +30,9 @@ pub enum ServerError {
     #[error("precondition failed")]
     PreconditionFailed,
 
+    #[error("locked")]
+    Locked,
+
     #[error("bad request: {0}")]
     BadRequest(String),
 
@@ -70,6 +73,7 @@ impl From<StoreError> for ServerError {
                 Self::PreconditionFailed
             }
             StoreError::Forbidden => Self::Forbidden,
+            StoreError::Locked => Self::Locked,
             StoreError::InvalidInput(msg) => Self::BadRequest(msg),
             StoreError::Internal(msg) => Self::Internal(msg),
         }
@@ -96,6 +100,7 @@ impl IntoResponse for ServerError {
             Self::PreconditionFailed => {
                 (StatusCode::PRECONDITION_FAILED, "Precondition Failed").into_response()
             }
+            Self::Locked => (StatusCode::LOCKED, "Locked").into_response(),
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
             Self::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response(),
         }

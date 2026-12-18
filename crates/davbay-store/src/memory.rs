@@ -1,15 +1,16 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::error::StoreError;
 use crate::models::{
-    compute_etag, AclEntry, AclPrivilege, Collection, CollectionKind, CollectionPatch, DavObject,
-    NewCollection, NewObject, NewPrincipal, NewScheduleMessage, Principal, PutCondition,
-    PutOutcome, ScheduleBoxKind, ScheduleMessage, SyncChange,
+    compute_etag, AclEntry, AclPrivilege, Collection, CollectionKind, CollectionPatch, DavLock,
+    DavObject, DelegatedCollection, LockScope, NewCollection, NewLock, NewObject, NewPrincipal,
+    NewScheduleMessage, Principal, PutCondition, PutOutcome, ScheduleBoxKind, ScheduleMessage,
+    SyncChange,
 };
 use crate::trait_def::DavStore;
 
@@ -29,6 +30,7 @@ struct Inner {
     sync_log: HashMap<Uuid, Vec<SyncLogEntry>>,
     acls: HashMap<(Uuid, Uuid), Vec<AclPrivilege>>,
     schedule_messages: HashMap<Uuid, ScheduleMessage>,
+    locks: HashMap<String, DavLock>,
 }
 
 /// Thread-safe in-memory implementation of `DavStore` suitable for tests and standalone dev mode.
@@ -122,6 +124,24 @@ impl DavStore for MemoryStore {
             .get(&id)
             .cloned()
             .ok_or(StoreError::NotFound)
+    }
+
+    async fn search_principals(&self, query: &str) -> Result<Vec<Principal>, StoreError> {
+        let q = query.trim().to_ascii_lowercase();
+        let guard = self.inner.read().await;
+        let mut out: Vec<Principal> = guard
+            .principals
+            .values()
+            .filter(|p| {
+                q.is_empty()
+                    || p.username.to_ascii_lowercase().contains(&q)
+                    || p.display_name.to_ascii_lowercase().contains(&q)
+                    || p.email.to_ascii_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.username.cmp(&b.username));
+        Ok(out)
     }
 
     async fn list_principals(&self) -> Result<Vec<Principal>, StoreError> {
@@ -243,6 +263,79 @@ impl DavStore for MemoryStore {
             .get(&(collection_id, href_name.to_owned()))
             .cloned()
             .ok_or(StoreError::NotFound)
+    }
+
+    async fn find_object_by_uid(
+        &self,
+        collection_id: Uuid,
+        uid: &str,
+    ) -> Result<Option<DavObject>, StoreError> {
+        let guard = self.inner.read().await;
+        if !guard.collections.contains_key(&collection_id) {
+            return Err(StoreError::NotFound);
+        }
+        Ok(guard
+            .objects
+            .values()
+            .find(|o| o.collection_id == collection_id && o.uid == uid)
+            .cloned())
+    }
+
+    async fn copy_object(
+        &self,
+        src_collection_id: Uuid,
+        src_href: &str,
+        dst_collection_id: Uuid,
+        dst_href: &str,
+        overwrite: bool,
+    ) -> Result<PutOutcome, StoreError> {
+        let src = self.get_object(src_collection_id, src_href).await?;
+        let cond = if overwrite {
+            PutCondition::None
+        } else {
+            PutCondition::IfNoneMatchAny
+        };
+        self.put_object(
+            NewObject {
+                collection_id: dst_collection_id,
+                href_name: dst_href.to_owned(),
+                uid: src.uid,
+                content_type: src.content_type,
+                data: src.data,
+                summary: src.summary,
+                component_kind: src.component_kind,
+                dtstart: src.dtstart,
+                dtend: src.dtend,
+            },
+            cond,
+        )
+        .await
+    }
+
+    async fn move_object(
+        &self,
+        src_collection_id: Uuid,
+        src_href: &str,
+        dst_collection_id: Uuid,
+        dst_href: &str,
+        overwrite: bool,
+    ) -> Result<PutOutcome, StoreError> {
+        if src_collection_id == dst_collection_id && src_href == dst_href {
+            let obj = self.get_object(src_collection_id, src_href).await?;
+            return Ok(PutOutcome::Updated(obj));
+        }
+        let outcome = self
+            .copy_object(
+                src_collection_id,
+                src_href,
+                dst_collection_id,
+                dst_href,
+                overwrite,
+            )
+            .await?;
+        self.delete_object(src_collection_id, src_href, None)
+            .await?;
+        Ok(outcome)
     }
 
     async fn list_objects(&self, collection_id: Uuid) -> Result<Vec<DavObject>, StoreError> {
@@ -453,6 +546,70 @@ impl DavStore for MemoryStore {
         Ok(())
     }
 
+    async fn replace_acls(
+        &self,
+        collection_id: Uuid,
+        entries: Vec<AclEntry>,
+    ) -> Result<Vec<AclEntry>, StoreError> {
+        let mut guard = self.inner.write().await;
+        if !guard.collections.contains_key(&collection_id) {
+            return Err(StoreError::NotFound);
+        }
+        for entry in &entries {
+            if !guard.principals.contains_key(&entry.grantee_principal_id) {
+                return Err(StoreError::NotFound);
+            }
+        }
+        guard.acls.retain(|(cid, _), _| *cid != collection_id);
+        let mut out = Vec::new();
+        for entry in entries {
+            if !entry.privileges.is_empty() {
+                guard.acls.insert(
+                    (collection_id, entry.grantee_principal_id),
+                    entry.privileges.clone(),
+                );
+                out.push(AclEntry {
+                    collection_id,
+                    grantee_principal_id: entry.grantee_principal_id,
+                    privileges: entry.privileges,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn list_delegated_collections(
+        &self,
+        grantee_principal_id: Uuid,
+    ) -> Result<Vec<DelegatedCollection>, StoreError> {
+        let guard = self.inner.read().await;
+        let mut out = Vec::new();
+        for ((cid, gid), privs) in &guard.acls {
+            if *gid != grantee_principal_id || privs.is_empty() {
+                continue;
+            }
+            if let Some(col) = guard.collections.get(cid) {
+                if col.owner_id == grantee_principal_id {
+                    continue;
+                }
+                if let Some(owner) = guard.principals.get(&col.owner_id) {
+                    out.push(DelegatedCollection {
+                        collection: col.clone(),
+                        owner: owner.clone(),
+                        privileges: privs.clone(),
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            a.owner
+                .username
+                .cmp(&b.owner.username)
+                .then_with(|| a.collection.slug.cmp(&b.collection.slug))
+        });
+        Ok(out)
+    }
+
     async fn get_acls(&self, collection_id: Uuid) -> Result<Vec<AclEntry>, StoreError> {
         let guard = self.inner.read().await;
         if !guard.collections.contains_key(&collection_id) {
@@ -565,6 +722,71 @@ impl DavStore for MemoryStore {
         }
         guard.schedule_messages.remove(&id);
         Ok(())
+    }
+
+    async fn create_lock(&self, lock: NewLock) -> Result<DavLock, StoreError> {
+        let mut guard = self.inner.write().await;
+        let now = Utc::now();
+        guard.locks.retain(|_, l| l.expires_at > now);
+
+        let existing: Vec<&DavLock> = guard
+            .locks
+            .values()
+            .filter(|l| l.resource_path == lock.resource_path)
+            .collect();
+
+        if !existing.is_empty() {
+            let conflict = lock.scope == LockScope::Exclusive
+                || existing.iter().any(|l| l.scope == LockScope::Exclusive);
+            if conflict {
+                return Err(StoreError::Locked);
+            }
+        }
+
+        let token = format!("opaquelocktoken:{}", Uuid::new_v4());
+        let record = DavLock {
+            token: token.clone(),
+            resource_path: lock.resource_path,
+            owner_principal_id: lock.owner_principal_id,
+            owner_label: lock.owner_label,
+            scope: lock.scope,
+            depth: lock.depth,
+            expires_at: lock.expires_at,
+            created_at: now,
+        };
+        guard.locks.insert(token, record.clone());
+        Ok(record)
+    }
+
+    async fn get_locks(&self, resource_path: &str) -> Result<Vec<DavLock>, StoreError> {
+        let guard = self.inner.read().await;
+        let now = Utc::now();
+        Ok(guard
+            .locks
+            .values()
+            .filter(|l| l.expires_at > now && l.resource_path == resource_path)
+            .cloned()
+            .collect())
+    }
+
+    async fn refresh_lock(
+        &self,
+        token: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<DavLock, StoreError> {
+        let mut guard = self.inner.write().await;
+        let lock = guard.locks.get_mut(token).ok_or(StoreError::NotFound)?;
+        lock.expires_at = expires_at;
+        Ok(lock.clone())
+    }
+
+    async fn delete_lock(&self, token: &str) -> Result<(), StoreError> {
+        let mut guard = self.inner.write().await;
+        guard
+            .locks
+            .remove(token)
+            .map(|_| ())
+            .ok_or(StoreError::NotFound)
     }
 }
 
@@ -701,5 +923,132 @@ mod tests {
                 "missing table {table} in migration"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn copy_move_locks_replace_acls_and_principal_search() {
+        let store = InMemoryDavStore::new();
+        let alice = store
+            .provision_principal_with_defaults("alice", "Alice Admin", "alice@example.com")
+            .await
+            .unwrap();
+        let bob = store
+            .provision_principal_with_defaults("bob", "Bob Builder", "bob@example.com")
+            .await
+            .unwrap();
+
+        // Principal search
+        let hits = store.search_principals("builder").await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].username, "bob");
+
+        let cal = store
+            .get_collection(alice.id, CollectionKind::Calendar, "default")
+            .await
+            .unwrap();
+        store
+            .put_object(
+                NewObject {
+                    collection_id: cal.id,
+                    href_name: "orig.ics".into(),
+                    uid: "uid-copy-1".into(),
+                    content_type: "text/calendar; charset=utf-8".into(),
+                    data: "BEGIN:VCALENDAR
+END:VCALENDAR
+"
+                    .into(),
+                    summary: Some("Orig".into()),
+                    component_kind: Some("VEVENT".into()),
+                    dtstart: None,
+                    dtend: None,
+                },
+                PutCondition::None,
+            )
+            .await
+            .unwrap();
+
+        // find_object_by_uid
+        let found = store
+            .find_object_by_uid(cal.id, "uid-copy-1")
+            .await
+            .unwrap();
+        assert!(found.is_some());
+
+        // COPY with overwrite=false then conflict
+        store
+            .copy_object(cal.id, "orig.ics", cal.id, "copy.ics", false)
+            .await
+            .unwrap();
+        let conflict = store
+            .copy_object(cal.id, "orig.ics", cal.id, "copy.ics", false)
+            .await;
+        assert_eq!(conflict.unwrap_err(), StoreError::PreconditionFailed);
+
+        // MOVE
+        store
+            .move_object(cal.id, "copy.ics", cal.id, "moved.ics", true)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_object(cal.id, "copy.ics").await.unwrap_err(),
+            StoreError::NotFound
+        );
+        assert!(store.get_object(cal.id, "moved.ics").await.is_ok());
+
+        // Atomic replace_acls + delegation listing
+        store
+            .replace_acls(
+                cal.id,
+                vec![AclEntry {
+                    collection_id: cal.id,
+                    grantee_principal_id: bob.id,
+                    privileges: vec![AclPrivilege::Read, AclPrivilege::Write],
+                }],
+            )
+            .await
+            .unwrap();
+        let delegated = store.list_delegated_collections(bob.id).await.unwrap();
+        assert_eq!(delegated.len(), 1);
+        assert_eq!(delegated[0].owner.username, "alice");
+
+        // Exclusive lock conflict + refresh + unlock
+        let lock = store
+            .create_lock(NewLock {
+                resource_path: "/dav/calendars/alice/default/moved.ics".into(),
+                owner_principal_id: alice.id,
+                owner_label: Some("alice".into()),
+                scope: LockScope::Exclusive,
+                depth: "0".into(),
+                expires_at: Utc::now() + chrono::Duration::seconds(300),
+            })
+            .await
+            .unwrap();
+        let second = store
+            .create_lock(NewLock {
+                resource_path: "/dav/calendars/alice/default/moved.ics".into(),
+                owner_principal_id: bob.id,
+                owner_label: Some("bob".into()),
+                scope: LockScope::Exclusive,
+                depth: "0".into(),
+                expires_at: Utc::now() + chrono::Duration::seconds(300),
+            })
+            .await;
+        assert_eq!(second.unwrap_err(), StoreError::Locked);
+        store
+            .refresh_lock(&lock.token, Utc::now() + chrono::Duration::seconds(600))
+            .await
+            .unwrap();
+        store.delete_lock(&lock.token).await.unwrap();
+        assert!(store
+            .get_locks("/dav/calendars/alice/default/moved.ics")
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Verify second migration SQL contains new tables/columns
+        assert!(crate::SECOND_MIGRATION_SQL.contains("dav_locks"));
+        assert!(crate::SECOND_MIGRATION_SQL.contains("dav_auth_tokens"));
+        assert!(crate::SECOND_MIGRATION_SQL.contains("password_hash"));
+        assert!(crate::SECOND_MIGRATION_SQL.contains("schedule_tag"));
     }
 }

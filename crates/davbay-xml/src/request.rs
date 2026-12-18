@@ -90,6 +90,55 @@ pub struct CalendarFilter {
     pub time_range: Option<TimeRange>,
     /// Optional property filters inside the component filter.
     pub prop_filters: Vec<XmlPropFilter>,
+    /// Optional `<C:expand start="..." end="..."/>` inside `<C:calendar-data>` (RFC 4791 §9.6.5).
+    pub expand: Option<TimeRange>,
+    /// Optional `<C:limit-recurrence-set start="..." end="..."/>` inside `<C:calendar-data>` (RFC 4791 §9.6.6).
+    pub limit_recurrence_set: Option<TimeRange>,
+}
+
+/// A `<D:property-search>` clause inside RFC 3744 `principal-property-search`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PrincipalPropertySearchClause {
+    pub props: Vec<PropertyName>,
+    pub match_text: String,
+}
+
+/// WebDAV `LOCK` scope (RFC 4918 §14.13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum XmlLockScope {
+    #[default]
+    Exclusive,
+    Shared,
+}
+
+/// Parsed WebDAV `LOCK` request body (`<D:lockinfo>`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LockInfoRequest {
+    pub scope: XmlLockScope,
+    pub owner: Option<String>,
+}
+
+/// Principal selector inside an RFC 3744 `<D:ace><D:principal>` element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum XmlAcePrincipal {
+    Href(String),
+    All,
+    Authenticated,
+    Unauthenticated,
+    SelfPrincipal,
+}
+
+/// A single Access Control Entry parsed from an RFC 3744 `ACL` request body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XmlAce {
+    pub principal: XmlAcePrincipal,
+    pub privileges: Vec<String>,
+}
+
+/// Parsed RFC 3744 `ACL` request body (`<D:acl>`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AclRequest {
+    pub aces: Vec<XmlAce>,
 }
 
 /// Filter criteria extracted from a CardDAV `addressbook-query` report.
@@ -133,6 +182,13 @@ pub enum ReportRequest {
         limit: Option<usize>,
         props: Vec<PropertyName>,
     },
+    /// WebDAV ACL `principal-property-search` (RFC 3744 §9.4).
+    PrincipalPropertySearch {
+        clauses: Vec<PrincipalPropertySearchClause>,
+        props: Vec<PropertyName>,
+    },
+    /// WebDAV ACL `principal-search-property-set` (RFC 3744 §9.5).
+    PrincipalSearchPropertySet,
 }
 
 /// Parsed `MKCALENDAR` request body (RFC 4791 §5.3.1).
@@ -396,6 +452,8 @@ pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
         AddressbookQuery,
         AddressbookMultiget,
         SyncCollection,
+        PrincipalPropertySearch,
+        PrincipalSearchPropertySet,
     }
 
     let mut reader = NsReader::from_reader(xml);
@@ -417,6 +475,10 @@ pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
     let mut current_param_filter: Option<XmlParamFilter> = None;
     let mut pending_text_match: Option<(XmlMatchType, bool, Option<String>)> = None;
 
+    let mut in_property_search = false;
+    let mut in_calendar_data = false;
+    let mut current_search_clause: Option<PrincipalPropertySearchClause> = None;
+    let mut search_clauses: Vec<PrincipalPropertySearchClause> = Vec::new();
     let mut capture_tag: Option<String> = None;
     let mut capture_buf = String::new();
 
@@ -432,16 +494,45 @@ pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
                         (NS_CARDDAV, "addressbook-query") => Kind::AddressbookQuery,
                         (NS_CARDDAV, "addressbook-multiget") => Kind::AddressbookMultiget,
                         (NS_DAV, "sync-collection") => Kind::SyncCollection,
+                        (NS_DAV, "principal-property-search") => Kind::PrincipalPropertySearch,
+                        (NS_DAV, "principal-search-property-set") => {
+                            Kind::PrincipalSearchPropertySet
+                        }
                         _ => return Err(XmlError::UnexpectedRoot(local)),
                     };
+                } else if in_calendar_data {
+                    if ns == NS_CALDAV && local == "expand" {
+                        cal_filter.expand = Some(TimeRange {
+                            start: attr_value(e, "start")?,
+                            end: attr_value(e, "end")?,
+                        });
+                    } else if ns == NS_CALDAV && local == "limit-recurrence-set" {
+                        cal_filter.limit_recurrence_set = Some(TimeRange {
+                            start: attr_value(e, "start")?,
+                            end: attr_value(e, "end")?,
+                        });
+                    }
                 } else if in_prop {
-                    props.push(PropertyName::new(ns, local));
+                    let pn = PropertyName::new(ns.clone(), local.clone());
+                    if in_property_search {
+                        if let Some(ref mut clause) = current_search_clause {
+                            clause.props.push(pn);
+                        }
+                    } else {
+                        if ns == NS_CALDAV && local == "calendar-data" {
+                            in_calendar_data = true;
+                        }
+                        props.push(pn);
+                    }
+                } else if ns == NS_DAV && local == "property-search" {
+                    in_property_search = true;
+                    current_search_clause = Some(PrincipalPropertySearchClause::default());
                 } else if ns == NS_DAV && local == "prop" {
                     in_prop = true;
                 } else if ns == NS_DAV
                     && matches!(
                         local.as_str(),
-                        "href" | "sync-token" | "sync-level" | "nresults"
+                        "href" | "sync-token" | "sync-level" | "nresults" | "match"
                     )
                 {
                     capture_tag = Some(local);
@@ -499,8 +590,35 @@ pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
             }
             Event::Empty(ref e) => {
                 let (ns, local) = resolve_name(&reader, e)?;
-                if in_prop {
-                    props.push(PropertyName::new(ns, local));
+                if kind == Kind::Unknown {
+                    kind = match (ns.as_str(), local.as_str()) {
+                        (NS_DAV, "principal-search-property-set") => {
+                            Kind::PrincipalSearchPropertySet
+                        }
+                        (NS_DAV, "sync-collection") => Kind::SyncCollection,
+                        _ => return Err(XmlError::UnexpectedRoot(local)),
+                    };
+                } else if in_calendar_data {
+                    if ns == NS_CALDAV && local == "expand" {
+                        cal_filter.expand = Some(TimeRange {
+                            start: attr_value(e, "start")?,
+                            end: attr_value(e, "end")?,
+                        });
+                    } else if ns == NS_CALDAV && local == "limit-recurrence-set" {
+                        cal_filter.limit_recurrence_set = Some(TimeRange {
+                            start: attr_value(e, "start")?,
+                            end: attr_value(e, "end")?,
+                        });
+                    }
+                } else if in_prop {
+                    let pn = PropertyName::new(ns, local);
+                    if in_property_search {
+                        if let Some(ref mut clause) = current_search_clause {
+                            clause.props.push(pn);
+                        }
+                    } else {
+                        props.push(pn);
+                    }
                 } else if ns == NS_CALDAV && local == "comp-filter" {
                     if let Some(name) = attr_value(e, "name")? {
                         if !name.eq_ignore_ascii_case("VCALENDAR") {
@@ -565,8 +683,15 @@ pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
                 };
                 let local_str = std::str::from_utf8(local.as_ref())?;
 
-                if ns_str == NS_DAV && local_str == "prop" && in_prop {
+                if ns_str == NS_CALDAV && local_str == "calendar-data" && in_calendar_data {
+                    in_calendar_data = false;
+                } else if ns_str == NS_DAV && local_str == "prop" && in_prop {
                     in_prop = false;
+                } else if ns_str == NS_DAV && local_str == "property-search" && in_property_search {
+                    in_property_search = false;
+                    if let Some(clause) = current_search_clause.take() {
+                        search_clauses.push(clause);
+                    }
                 } else if (ns_str == NS_CARDDAV || ns_str == NS_CALDAV)
                     && local_str == "param-filter"
                 {
@@ -602,6 +727,11 @@ pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
                             }
                             "nresults" => {
                                 limit = val.parse::<usize>().ok();
+                            }
+                            "match" => {
+                                if let Some(ref mut clause) = current_search_clause {
+                                    clause.match_text = val;
+                                }
                             }
                             "text-match" => {
                                 if let Some((match_type, negate_condition, collation)) =
@@ -653,6 +783,11 @@ pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
             limit,
             props,
         }),
+        Kind::PrincipalPropertySearch => Ok(ReportRequest::PrincipalPropertySearch {
+            clauses: search_clauses,
+            props,
+        }),
+        Kind::PrincipalSearchPropertySet => Ok(ReportRequest::PrincipalSearchPropertySet),
         Kind::Unknown => Err(XmlError::InvalidStructure("missing REPORT root".into())),
     }
 }
@@ -807,6 +942,179 @@ pub fn parse_mkcol(xml: &[u8]) -> Result<MkcolRequest, XmlError> {
     Ok(req)
 }
 
+/// Parse a WebDAV `LOCK` request body (`<D:lockinfo>`, RFC 4918 §9.10).
+/// An empty body is valid for lock refresh and returns default exclusive lockinfo.
+pub fn parse_lockinfo(xml: &[u8]) -> Result<LockInfoRequest, XmlError> {
+    if xml.iter().all(u8::is_ascii_whitespace) {
+        return Ok(LockInfoRequest::default());
+    }
+    let mut reader = NsReader::from_reader(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut req = LockInfoRequest::default();
+    let mut saw_root = false;
+    let mut in_owner = false;
+    let mut owner_buf = String::new();
+
+    loop {
+        match reader.read_event_into(&mut buf)? {
+            Event::Start(ref e) => {
+                let (ns, local) = resolve_name(&reader, e)?;
+                if !saw_root {
+                    if local != "lockinfo" {
+                        return Err(XmlError::UnexpectedRoot(local));
+                    }
+                    saw_root = true;
+                } else if ns == NS_DAV && local == "shared" {
+                    req.scope = XmlLockScope::Shared;
+                } else if ns == NS_DAV && local == "exclusive" {
+                    req.scope = XmlLockScope::Exclusive;
+                } else if ns == NS_DAV && local == "owner" {
+                    in_owner = true;
+                    owner_buf.clear();
+                }
+            }
+            Event::Empty(ref e) => {
+                let (ns, local) = resolve_name(&reader, e)?;
+                if ns == NS_DAV && local == "shared" {
+                    req.scope = XmlLockScope::Shared;
+                } else if ns == NS_DAV && local == "exclusive" {
+                    req.scope = XmlLockScope::Exclusive;
+                }
+            }
+            Event::Text(ref e) => {
+                if in_owner {
+                    owner_buf.push_str(&e.unescape()?);
+                }
+            }
+            Event::End(ref e) => {
+                let (ns, local) = reader.resolve_element(e.name());
+                let ns_str = match &ns {
+                    ResolveResult::Bound(b) => std::str::from_utf8(b.as_ref())?,
+                    ResolveResult::Unbound | ResolveResult::Unknown(_) => "",
+                };
+                let local_str = std::str::from_utf8(local.as_ref())?;
+                if ns_str == NS_DAV && local_str == "owner" && in_owner {
+                    in_owner = false;
+                    let trimmed = owner_buf.trim().to_owned();
+                    if !trimmed.is_empty() {
+                        req.owner = Some(trimmed);
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(req)
+}
+
+/// Parse an RFC 3744 `ACL` request body (`<D:acl><D:ace>...</D:ace></D:acl>`).
+pub fn parse_acl(xml: &[u8]) -> Result<AclRequest, XmlError> {
+    if xml.iter().all(u8::is_ascii_whitespace) {
+        return Ok(AclRequest::default());
+    }
+    let mut reader = NsReader::from_reader(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+
+    let mut req = AclRequest::default();
+    let mut saw_root = false;
+    let mut in_ace = false;
+    let mut in_principal = false;
+    let mut in_grant = false;
+    let mut in_privilege = false;
+    let mut in_href = false;
+    let mut href_buf = String::new();
+
+    let mut cur_principal: Option<XmlAcePrincipal> = None;
+    let mut cur_privileges: Vec<String> = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf)? {
+            Event::Start(ref e) => {
+                let (ns, local) = resolve_name(&reader, e)?;
+                if !saw_root {
+                    if local != "acl" {
+                        return Err(XmlError::UnexpectedRoot(local));
+                    }
+                    saw_root = true;
+                } else if ns == NS_DAV && local == "ace" {
+                    in_ace = true;
+                    cur_principal = None;
+                    cur_privileges.clear();
+                } else if in_ace && ns == NS_DAV && local == "principal" {
+                    in_principal = true;
+                } else if in_principal && ns == NS_DAV && local == "href" {
+                    in_href = true;
+                    href_buf.clear();
+                } else if in_ace && ns == NS_DAV && local == "grant" {
+                    in_grant = true;
+                } else if in_grant && ns == NS_DAV && local == "privilege" {
+                    in_privilege = true;
+                } else if in_privilege {
+                    cur_privileges.push(local);
+                }
+            }
+            Event::Empty(ref e) => {
+                let (ns, local) = resolve_name(&reader, e)?;
+                if !saw_root && local == "acl" {
+                    saw_root = true;
+                } else if in_principal && ns == NS_DAV {
+                    match local.as_str() {
+                        "all" => cur_principal = Some(XmlAcePrincipal::All),
+                        "authenticated" => cur_principal = Some(XmlAcePrincipal::Authenticated),
+                        "unauthenticated" => cur_principal = Some(XmlAcePrincipal::Unauthenticated),
+                        "self" => cur_principal = Some(XmlAcePrincipal::SelfPrincipal),
+                        _ => {}
+                    }
+                } else if in_privilege {
+                    cur_privileges.push(local);
+                }
+            }
+            Event::Text(ref e) => {
+                if in_href {
+                    href_buf.push_str(&e.unescape()?);
+                }
+            }
+            Event::End(ref e) => {
+                let (ns, local) = reader.resolve_element(e.name());
+                let ns_str = match &ns {
+                    ResolveResult::Bound(b) => std::str::from_utf8(b.as_ref())?,
+                    ResolveResult::Unbound | ResolveResult::Unknown(_) => "",
+                };
+                let local_str = std::str::from_utf8(local.as_ref())?;
+                if ns_str == NS_DAV && local_str == "href" && in_href {
+                    in_href = false;
+                    let trimmed = href_buf.trim().to_owned();
+                    if !trimmed.is_empty() {
+                        cur_principal = Some(XmlAcePrincipal::Href(trimmed));
+                    }
+                } else if ns_str == NS_DAV && local_str == "principal" && in_principal {
+                    in_principal = false;
+                } else if ns_str == NS_DAV && local_str == "privilege" && in_privilege {
+                    in_privilege = false;
+                } else if ns_str == NS_DAV && local_str == "grant" && in_grant {
+                    in_grant = false;
+                } else if ns_str == NS_DAV && local_str == "ace" && in_ace {
+                    in_ace = false;
+                    if let Some(principal) = cur_principal.take() {
+                        req.aces.push(XmlAce {
+                            principal,
+                            privileges: std::mem::take(&mut cur_privileges),
+                        });
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(req)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,6 +1209,8 @@ mod tests {
                         end: Some("20261231T235959Z".into()),
                     }),
                     prop_filters: Vec::new(),
+                    expand: None,
+                    limit_recurrence_set: None,
                 },
             }
         );
@@ -1012,5 +1322,71 @@ mod tests {
         assert!(parsed_col.is_addressbook);
         assert!(!parsed_col.is_calendar);
         assert_eq!(parsed_col.display_name.as_deref(), Some("Team Contacts"));
+    }
+
+    #[test]
+    fn parses_lockinfo_acl_principal_search_and_calendar_expand() {
+        let lock_xml = br#"<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:">
+  <D:lockscope><D:exclusive/></D:lockscope>
+  <D:locktype><D:write/></D:locktype>
+  <D:owner><D:href>mailto:alice@example.com</D:href></D:owner>
+</D:lockinfo>"#;
+        let lock = parse_lockinfo(lock_xml).expect("lockinfo");
+        assert_eq!(lock.scope, XmlLockScope::Exclusive);
+        assert_eq!(lock.owner.as_deref(), Some("mailto:alice@example.com"));
+
+        let acl_xml = br#"<?xml version="1.0" encoding="utf-8"?>
+<D:acl xmlns:D="DAV:">
+  <D:ace>
+    <D:principal><D:href>/dav/principals/bob/</D:href></D:principal>
+    <D:grant><D:privilege><D:read/></D:privilege><D:privilege><D:write/></D:privilege></D:grant>
+  </D:ace>
+</D:acl>"#;
+        let acl = parse_acl(acl_xml).expect("acl");
+        assert_eq!(acl.aces.len(), 1);
+        assert_eq!(
+            acl.aces[0].principal,
+            XmlAcePrincipal::Href("/dav/principals/bob/".into())
+        );
+        assert_eq!(acl.aces[0].privileges, vec!["read", "write"]);
+
+        let pps_xml = br#"<?xml version="1.0" encoding="utf-8"?>
+<D:principal-property-search xmlns:D="DAV:">
+  <D:property-search>
+    <D:prop><D:displayname/></D:prop>
+    <D:match>bob</D:match>
+  </D:property-search>
+  <D:prop><D:displayname/></D:prop>
+</D:principal-property-search>"#;
+        let rep = parse_report(pps_xml).expect("principal-property-search");
+        match rep {
+            ReportRequest::PrincipalPropertySearch { clauses, props } => {
+                assert_eq!(clauses.len(), 1);
+                assert_eq!(clauses[0].match_text, "bob");
+                assert_eq!(props.len(), 1);
+            }
+            other => panic!("unexpected report: {other:?}"),
+        }
+
+        let expand_xml = br#"<?xml version="1.0" encoding="utf-8"?>
+<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:prop>
+    <D:getetag/>
+    <C:calendar-data>
+      <C:expand start="20260301T000000Z" end="20260401T000000Z"/>
+    </C:calendar-data>
+  </D:prop>
+  <C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"/></C:comp-filter></C:filter>
+</C:calendar-query>"#;
+        let rep2 = parse_report(expand_xml).expect("calendar-query expand");
+        match rep2 {
+            ReportRequest::CalendarQuery { filter, .. } => {
+                let exp = filter.expand.expect("expand");
+                assert_eq!(exp.start.as_deref(), Some("20260301T000000Z"));
+                assert_eq!(exp.end.as_deref(), Some("20260401T000000Z"));
+            }
+            other => panic!("unexpected report: {other:?}"),
+        }
     }
 }

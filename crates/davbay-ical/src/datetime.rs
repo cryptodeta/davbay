@@ -77,6 +77,17 @@ impl IcalDateTime {
         matches!(self, Self::Date(_))
     }
 
+    /// Construct an occurrence instant on `date` at local wall-clock `time`, preserving timezone semantics.
+    #[must_use]
+    pub fn with_local_date_time(self, date: NaiveDate, time: NaiveTime) -> Self {
+        match self {
+            Self::Date(_) => Self::Date(date),
+            Self::Floating(_) => Self::Floating(date.and_time(time)),
+            Self::Utc(_) => Self::Utc(Utc.from_utc_datetime(&date.and_time(time))),
+            Self::Zoned(_, tz) => Self::Zoned(date.and_time(time), tz),
+        }
+    }
+
     /// Construct an occurrence instant on `date` preserving this value's wall-clock time and timezone.
     #[must_use]
     pub fn with_local_date(self, date: NaiveDate) -> Self {

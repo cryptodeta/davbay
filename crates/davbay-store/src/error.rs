@@ -23,6 +23,10 @@ pub enum StoreError {
     #[error("forbidden")]
     Forbidden,
 
+    /// Resource is locked by an active RFC 4918 WebDAV lock (HTTP 423).
+    #[error("resource is locked")]
+    Locked,
+
     /// Caller supplied invalid input (e.g. empty slug or illegal path characters).
     #[error("invalid input: {0}")]
     InvalidInput(String),

@@ -15,6 +15,26 @@ pub enum ResourceTypeKind {
     Principal,
     ScheduleInbox,
     ScheduleOutbox,
+    CalendarProxyRead,
+    CalendarProxyWrite,
+}
+
+/// An RFC 3744 Access Control Entry serialized inside `<D:acl>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AceXml {
+    pub principal_href: String,
+    pub privileges: Vec<String>,
+    pub protected: bool,
+}
+
+/// An RFC 4918 `<D:activelock>` element serialized inside `<D:lockdiscovery>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveLockXml {
+    pub scope_exclusive: bool,
+    pub depth: String,
+    pub owner: Option<String>,
+    pub timeout_seconds: u64,
+    pub token: String,
 }
 
 /// Typed WebDAV property values for `207 Multi-Status` serialization.
@@ -28,6 +48,14 @@ pub enum PropValue {
     ResourceType(Vec<ResourceTypeKind>),
     /// Property wrapping a single `<D:href>...</D:href>` child element.
     Href(PropertyName, String),
+    /// Property wrapping zero or more `<D:href>...</D:href>` child elements.
+    Hrefs(PropertyName, Vec<String>),
+    /// `<D:acl>` property listing access control entries (RFC 3744).
+    Acl(Vec<AceXml>),
+    /// `<D:lockdiscovery>` property listing active locks (RFC 4918).
+    LockDiscovery(Vec<ActiveLockXml>),
+    /// `<D:supportedlock>` advertising exclusive and shared write locks (RFC 4918).
+    SupportedLock,
     /// `<C:supported-calendar-component-set>` listing `<C:comp name="..."/>`.
     SupportedCalendarComponentSet(Vec<String>),
     /// `<D:supported-report-set>` listing supported report element names.
@@ -241,6 +269,8 @@ fn write_prop_value(
                     ResourceTypeKind::Principal => "D:principal",
                     ResourceTypeKind::ScheduleInbox => "C:schedule-inbox",
                     ResourceTypeKind::ScheduleOutbox => "C:schedule-outbox",
+                    ResourceTypeKind::CalendarProxyRead => "CS:calendar-proxy-read",
+                    ResourceTypeKind::CalendarProxyWrite => "CS:calendar-proxy-write",
                 };
                 writer.write_event(Event::Empty(BytesStart::new(tag)))?;
             }
@@ -251,6 +281,57 @@ fn write_prop_value(
             writer.write_event(Event::Start(BytesStart::new(&tag)))?;
             write_text_elem(writer, "D:href", href)?;
             writer.write_event(Event::End(BytesEnd::new(&tag)))?;
+        }
+        PropValue::Hrefs(name, hrefs) => {
+            let tag = name.prefixed_tag();
+            writer.write_event(Event::Start(BytesStart::new(&tag)))?;
+            for href in hrefs {
+                write_text_elem(writer, "D:href", href)?;
+            }
+            writer.write_event(Event::End(BytesEnd::new(&tag)))?;
+        }
+        PropValue::Acl(aces) => {
+            writer.write_event(Event::Start(BytesStart::new("D:acl")))?;
+            for ace in aces {
+                writer.write_event(Event::Start(BytesStart::new("D:ace")))?;
+                writer.write_event(Event::Start(BytesStart::new("D:principal")))?;
+                write_text_elem(writer, "D:href", &ace.principal_href)?;
+                writer.write_event(Event::End(BytesEnd::new("D:principal")))?;
+                writer.write_event(Event::Start(BytesStart::new("D:grant")))?;
+                for priv_name in &ace.privileges {
+                    writer.write_event(Event::Start(BytesStart::new("D:privilege")))?;
+                    let tag = format!("D:{priv_name}");
+                    writer.write_event(Event::Empty(BytesStart::new(&tag)))?;
+                    writer.write_event(Event::End(BytesEnd::new("D:privilege")))?;
+                }
+                writer.write_event(Event::End(BytesEnd::new("D:grant")))?;
+                if ace.protected {
+                    writer.write_event(Event::Empty(BytesStart::new("D:protected")))?;
+                }
+                writer.write_event(Event::End(BytesEnd::new("D:ace")))?;
+            }
+            writer.write_event(Event::End(BytesEnd::new("D:acl")))?;
+        }
+        PropValue::LockDiscovery(locks) => {
+            writer.write_event(Event::Start(BytesStart::new("D:lockdiscovery")))?;
+            for lock in locks {
+                write_active_lock(writer, lock)?;
+            }
+            writer.write_event(Event::End(BytesEnd::new("D:lockdiscovery")))?;
+        }
+        PropValue::SupportedLock => {
+            writer.write_event(Event::Start(BytesStart::new("D:supportedlock")))?;
+            for scope in ["D:exclusive", "D:shared"] {
+                writer.write_event(Event::Start(BytesStart::new("D:lockentry")))?;
+                writer.write_event(Event::Start(BytesStart::new("D:lockscope")))?;
+                writer.write_event(Event::Empty(BytesStart::new(scope)))?;
+                writer.write_event(Event::End(BytesEnd::new("D:lockscope")))?;
+                writer.write_event(Event::Start(BytesStart::new("D:locktype")))?;
+                writer.write_event(Event::Empty(BytesStart::new("D:write")))?;
+                writer.write_event(Event::End(BytesEnd::new("D:locktype")))?;
+                writer.write_event(Event::End(BytesEnd::new("D:lockentry")))?;
+            }
+            writer.write_event(Event::End(BytesEnd::new("D:supportedlock")))?;
         }
         PropValue::SupportedCalendarComponentSet(comps) => {
             writer.write_event(Event::Start(BytesStart::new(
@@ -297,6 +378,82 @@ fn write_prop_value(
         }
     }
     Ok(())
+}
+
+fn write_active_lock(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    lock: &ActiveLockXml,
+) -> Result<(), XmlError> {
+    writer.write_event(Event::Start(BytesStart::new("D:activelock")))?;
+    writer.write_event(Event::Start(BytesStart::new("D:locktype")))?;
+    writer.write_event(Event::Empty(BytesStart::new("D:write")))?;
+    writer.write_event(Event::End(BytesEnd::new("D:locktype")))?;
+    writer.write_event(Event::Start(BytesStart::new("D:lockscope")))?;
+    writer.write_event(Event::Empty(BytesStart::new(if lock.scope_exclusive {
+        "D:exclusive"
+    } else {
+        "D:shared"
+    })))?;
+    writer.write_event(Event::End(BytesEnd::new("D:lockscope")))?;
+    write_text_elem(writer, "D:depth", &lock.depth)?;
+    if let Some(ref owner) = lock.owner {
+        writer.write_event(Event::Start(BytesStart::new("D:owner")))?;
+        write_text_elem(writer, "D:href", owner)?;
+        writer.write_event(Event::End(BytesEnd::new("D:owner")))?;
+    }
+    write_text_elem(
+        writer,
+        "D:timeout",
+        &format!("Second-{}", lock.timeout_seconds),
+    )?;
+    writer.write_event(Event::Start(BytesStart::new("D:locktoken")))?;
+    write_text_elem(writer, "D:href", &lock.token)?;
+    writer.write_event(Event::End(BytesEnd::new("D:locktoken")))?;
+    writer.write_event(Event::End(BytesEnd::new("D:activelock")))?;
+    Ok(())
+}
+
+/// Serialize a standalone `<D:prop><D:lockdiscovery>...</D:lockdiscovery></D:prop>` body
+/// for RFC 4918 `LOCK` responses.
+pub fn serialize_lock_prop(lock: &ActiveLockXml) -> Result<String, XmlError> {
+    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("utf-8"), None)))?;
+    let mut root = BytesStart::new("D:prop");
+    root.push_attribute(("xmlns:D", NS_DAV));
+    writer.write_event(Event::Start(root))?;
+    writer.write_event(Event::Start(BytesStart::new("D:lockdiscovery")))?;
+    write_active_lock(&mut writer, lock)?;
+    writer.write_event(Event::End(BytesEnd::new("D:lockdiscovery")))?;
+    writer.write_event(Event::End(BytesEnd::new("D:prop")))?;
+    let bytes = writer.into_inner().into_inner();
+    Ok(String::from_utf8(bytes)?)
+}
+
+/// Serialize an RFC 3744 §9.5 `<D:principal-search-property-set>` response.
+pub fn serialize_principal_search_property_set() -> Result<String, XmlError> {
+    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("utf-8"), None)))?;
+    let mut root = BytesStart::new("D:principal-search-property-set");
+    root.push_attribute(("xmlns:D", NS_DAV));
+    root.push_attribute(("xmlns:C", NS_CALDAV));
+    writer.write_event(Event::Start(root))?;
+    for (tag, desc) in [
+        ("D:displayname", "Display Name"),
+        (
+            "C:calendar-user-address-set",
+            "Email / Calendar User Address",
+        ),
+    ] {
+        writer.write_event(Event::Start(BytesStart::new("D:principal-search-property")))?;
+        writer.write_event(Event::Start(BytesStart::new("D:prop")))?;
+        writer.write_event(Event::Empty(BytesStart::new(tag)))?;
+        writer.write_event(Event::End(BytesEnd::new("D:prop")))?;
+        write_text_elem(&mut writer, "D:description", desc)?;
+        writer.write_event(Event::End(BytesEnd::new("D:principal-search-property")))?;
+    }
+    writer.write_event(Event::End(BytesEnd::new("D:principal-search-property-set")))?;
+    let bytes = writer.into_inner().into_inner();
+    Ok(String::from_utf8(bytes)?)
 }
 
 #[cfg(test)]

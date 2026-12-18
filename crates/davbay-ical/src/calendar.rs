@@ -89,6 +89,12 @@ impl IcalComponent {
         self.property_value("SUMMARY")
     }
 
+    /// Parse a named date/date-time property with timezone awareness.
+    pub fn datetime_prop(&self, name: &str) -> Option<IcalDateTime> {
+        let prop = self.property(name)?;
+        IcalDateTime::parse(&prop.value, prop.param("TZID")).ok()
+    }
+
     /// Parse the component's `DTSTART` with timezone awareness.
     pub fn dtstart(&self) -> Option<IcalDateTime> {
         let prop = self.property("DTSTART")?;
@@ -416,13 +422,26 @@ impl ICalendar {
                 continue;
             }
             saw_master = true;
-            let Some(dtstart) = comp.dtstart() else {
+            let anchor = comp.dtstart().or_else(|| {
+                if comp.kind == ComponentKind::VTodo {
+                    comp.datetime_prop("DUE")
+                        .or_else(|| comp.datetime_prop("COMPLETED"))
+                        .or_else(|| comp.datetime_prop("CREATED"))
+                } else {
+                    None
+                }
+            });
+            let Some(dtstart) = anchor else {
                 continue;
             };
             let duration = comp.effective_duration();
             let rule = comp.rrule().ok().flatten();
             let rdates = comp.rdates();
-            let exdates = comp.exdates();
+            let exdates: Vec<DateTime<Utc>> = comp
+                .exdates()
+                .into_iter()
+                .map(IcalDateTime::to_utc)
+                .collect();
             let comp_uid = comp.uid().unwrap_or("");
             let comp_overrides: Vec<RecurrenceOverride> = overrides
                 .iter()
@@ -430,10 +449,11 @@ impl ICalendar {
                 .map(|(_, ov)| ov.clone())
                 .collect();
 
+            let rules: Vec<RRule> = rule.into_iter().collect();
             all_occurrences.extend(expand_recurrence_set(
                 dtstart,
                 duration,
-                rule.as_ref(),
+                &rules,
                 &rdates,
                 &exdates,
                 &comp_overrides,
@@ -524,5 +544,225 @@ impl ICalendar {
     pub fn organizer(&self) -> Option<&str> {
         self.primary_component()
             .and_then(|c| c.property_value("ORGANIZER"))
+    }
+
+    /// Expand recurring components into standalone UTC instances intersecting `[start, end)`
+    /// per RFC 4791 §9.6.5 (`<C:expand start="..." end="..."/>`).
+    ///
+    /// Strips `VTIMEZONE`, `RRULE`, `RDATE`, and `EXDATE`, and emits each occurrence with
+    /// UTC `DTSTART` / `DTEND` and `RECURRENCE-ID` (for recurring series).
+    #[must_use]
+    pub fn expand_for_range(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> Self {
+        let mut out_components = Vec::new();
+
+        for kind in [
+            ComponentKind::VEvent,
+            ComponentKind::VTodo,
+            ComponentKind::VJournal,
+        ] {
+            let matching: Vec<&IcalComponent> =
+                self.components.iter().filter(|c| c.kind == kind).collect();
+            if matching.is_empty() {
+                continue;
+            }
+
+            let mut override_by_rec_id: std::collections::BTreeMap<DateTime<Utc>, &IcalComponent> =
+                std::collections::BTreeMap::new();
+            for comp in &matching {
+                if let Some(rec) = comp.recurrence_id() {
+                    override_by_rec_id.insert(rec.to_utc(), comp);
+                }
+            }
+
+            for master in &matching {
+                if master.recurrence_id().is_some() {
+                    continue;
+                }
+                let is_recurring =
+                    master.property("RRULE").is_some() || master.property("RDATE").is_some();
+                let occs = self.expand_components(&kind, Some(start), Some(end));
+                for occ in occs {
+                    if occ.cancelled {
+                        continue;
+                    }
+                    let base = override_by_rec_id
+                        .values()
+                        .find(|ov| ov.dtstart().map(IcalDateTime::to_utc) == Some(occ.start))
+                        .copied()
+                        .unwrap_or(master);
+
+                    let mut props: Vec<ContentLine> = base
+                        .properties
+                        .iter()
+                        .filter(|p| {
+                            !matches!(
+                                p.name.as_str(),
+                                "RRULE"
+                                    | "RDATE"
+                                    | "EXDATE"
+                                    | "DTSTART"
+                                    | "DTEND"
+                                    | "DURATION"
+                                    | "RECURRENCE-ID"
+                            )
+                        })
+                        .cloned()
+                        .collect();
+
+                    props.push(ContentLine {
+                        name: "DTSTART".into(),
+                        params: Vec::new(),
+                        value: crate::datetime::format_ical_utc(occ.start),
+                    });
+                    if kind == ComponentKind::VEvent {
+                        props.push(ContentLine {
+                            name: "DTEND".into(),
+                            params: Vec::new(),
+                            value: crate::datetime::format_ical_utc(occ.end),
+                        });
+                    } else if kind == ComponentKind::VTodo && occ.end > occ.start {
+                        props.push(ContentLine {
+                            name: "DUE".into(),
+                            params: Vec::new(),
+                            value: crate::datetime::format_ical_utc(occ.end),
+                        });
+                    }
+                    if is_recurring {
+                        let rec_val = base.recurrence_id().map_or(occ.start, IcalDateTime::to_utc);
+                        props.push(ContentLine {
+                            name: "RECURRENCE-ID".into(),
+                            params: Vec::new(),
+                            value: crate::datetime::format_ical_utc(rec_val),
+                        });
+                    }
+
+                    out_components.push(IcalComponent {
+                        kind: kind.clone(),
+                        properties: props,
+                        subcomponents: base.subcomponents.clone(),
+                    });
+                }
+            }
+        }
+
+        Self {
+            properties: self.properties.clone(),
+            components: out_components,
+        }
+    }
+
+    /// Limit overridden recurrence instances to those intersecting `[start, end)`
+    /// per RFC 4791 §9.6.6 (`<C:limit-recurrence-set start="..." end="..."/>`).
+    #[must_use]
+    pub fn limit_recurrence_set(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> Self {
+        let components = self
+            .components
+            .iter()
+            .filter(|comp| {
+                let Some(rec_id) = comp.recurrence_id() else {
+                    return true;
+                };
+                let occ_start = comp
+                    .dtstart()
+                    .map_or_else(|| rec_id.to_utc(), IcalDateTime::to_utc);
+                let occ_end = occ_start + comp.effective_duration();
+                let intersects_occ = occ_start < end
+                    && (occ_end > start || (occ_start == occ_end && occ_start >= start));
+                let rec_utc = rec_id.to_utc();
+                let intersects_rec = rec_utc >= start && rec_utc < end;
+                intersects_occ || intersects_rec
+            })
+            .cloned()
+            .collect();
+
+        Self {
+            properties: self.properties.clone(),
+            components,
+        }
+    }
+
+    /// Clone this calendar with a specific top-level iTIP `METHOD` property (e.g. `REQUEST`, `REPLY`, `CANCEL`).
+    #[must_use]
+    pub fn with_method(&self, method: &str) -> Self {
+        let mut props: Vec<ContentLine> = self
+            .properties
+            .iter()
+            .filter(|p| !p.name.eq_ignore_ascii_case("METHOD"))
+            .cloned()
+            .collect();
+        props.push(ContentLine {
+            name: "METHOD".into(),
+            params: Vec::new(),
+            value: method.to_ascii_uppercase(),
+        });
+        Self {
+            properties: props,
+            components: self.components.clone(),
+        }
+    }
+
+    /// Extract an attendee's `PARTSTAT` parameter (e.g. `ACCEPTED`, `DECLINED`, `TENTATIVE`)
+    /// from the primary component for the given email (case-insensitive, with or without `mailto:`).
+    pub fn attendee_partstat(&self, email: &str) -> Option<String> {
+        let target = email
+            .trim()
+            .trim_start_matches("mailto:")
+            .trim_start_matches("MAILTO:");
+        let comp = self.primary_component()?;
+        for prop in comp.properties_named("ATTENDEE") {
+            let addr = prop
+                .value
+                .trim()
+                .trim_start_matches("mailto:")
+                .trim_start_matches("MAILTO:");
+            if addr.eq_ignore_ascii_case(target) {
+                if let Some(ps) = prop.param("PARTSTAT") {
+                    return Some(ps.to_ascii_uppercase());
+                }
+            }
+        }
+        None
+    }
+
+    /// Update an attendee's `PARTSTAT` parameter in-place across all matching `ATTENDEE` lines
+    /// in primary components. Returns `true` if at least one attendee entry was updated.
+    pub fn update_attendee_partstat(&mut self, email: &str, partstat: &str) -> bool {
+        let target = email
+            .trim()
+            .trim_start_matches("mailto:")
+            .trim_start_matches("MAILTO:");
+        let mut updated = false;
+        for comp in &mut self.components {
+            if !matches!(
+                comp.kind,
+                ComponentKind::VEvent | ComponentKind::VTodo | ComponentKind::VJournal
+            ) {
+                continue;
+            }
+            for prop in &mut comp.properties {
+                if !prop.name.eq_ignore_ascii_case("ATTENDEE") {
+                    continue;
+                }
+                let addr = prop
+                    .value
+                    .trim()
+                    .trim_start_matches("mailto:")
+                    .trim_start_matches("MAILTO:");
+                if addr.eq_ignore_ascii_case(target) {
+                    if let Some((_, val)) = prop
+                        .params
+                        .iter_mut()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("PARTSTAT"))
+                    {
+                        *val = partstat.to_ascii_uppercase();
+                    } else {
+                        prop.params
+                            .push(("PARTSTAT".into(), partstat.to_ascii_uppercase()));
+                    }
+                    updated = true;
+                }
+            }
+        }
+        updated
     }
 }

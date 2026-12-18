@@ -192,4 +192,163 @@ mod tests {
         assert!(text.contains("BEGIN:VFREEBUSY"));
         assert!(text.contains("FREEBUSY;FBTYPE=BUSY:20260501T090000Z/20260501T110000Z"));
     }
+
+    #[test]
+    fn expands_byhour_byminute_bysecond_byyearday_byweekno_and_bysetpos() {
+        // BYHOUR + BYMINUTE + BYSECOND on DAILY
+        let dt = IcalDateTime::parse("20260101T080000Z", None).unwrap();
+        let rule_hms =
+            RRule::parse("FREQ=DAILY;BYHOUR=9,14;BYMINUTE=30;BYSECOND=15;COUNT=4").unwrap();
+        let occs_hms = rule_hms.expand(dt, None);
+        assert_eq!(occs_hms.len(), 4);
+        assert_eq!(
+            occs_hms[0],
+            Utc.with_ymd_and_hms(2026, 1, 1, 9, 30, 15).unwrap()
+        );
+        assert_eq!(
+            occs_hms[1],
+            Utc.with_ymd_and_hms(2026, 1, 1, 14, 30, 15).unwrap()
+        );
+        assert_eq!(
+            occs_hms[2],
+            Utc.with_ymd_and_hms(2026, 1, 2, 9, 30, 15).unwrap()
+        );
+        assert_eq!(
+            occs_hms[3],
+            Utc.with_ymd_and_hms(2026, 1, 2, 14, 30, 15).unwrap()
+        );
+
+        // BYYEARDAY positive (1 = Jan 1) and negative (-1 = Dec 31)
+        let rule_yd = RRule::parse("FREQ=YEARLY;BYYEARDAY=1,-1;COUNT=4").unwrap();
+        let occs_yd = rule_yd.expand(dt, None);
+        assert_eq!(occs_yd.len(), 4);
+        assert_eq!(
+            occs_yd[0],
+            Utc.with_ymd_and_hms(2026, 1, 1, 8, 0, 0).unwrap()
+        );
+        assert_eq!(
+            occs_yd[1],
+            Utc.with_ymd_and_hms(2026, 12, 31, 8, 0, 0).unwrap()
+        );
+        assert_eq!(
+            occs_yd[2],
+            Utc.with_ymd_and_hms(2027, 1, 1, 8, 0, 0).unwrap()
+        );
+        assert_eq!(
+            occs_yd[3],
+            Utc.with_ymd_and_hms(2027, 12, 31, 8, 0, 0).unwrap()
+        );
+
+        // BYWEEKNO (week 1 and week 20 Mondays)
+        let dt_wk = IcalDateTime::parse("20260101T100000Z", None).unwrap();
+        let rule_wn = RRule::parse("FREQ=YEARLY;BYWEEKNO=1,20;BYDAY=MO;COUNT=3").unwrap();
+        let occs_wn = rule_wn.expand(dt_wk, None);
+        assert_eq!(occs_wn.len(), 3);
+        // 2026 ISO week 1 starts Mon 2025-12-29 (< dtstart), so first match is week 20 Mon 2026-05-11
+        assert_eq!(
+            occs_wn[0],
+            Utc.with_ymd_and_hms(2026, 5, 11, 10, 0, 0).unwrap()
+        );
+        // 2027 ISO week 1 starts Mon 2027-01-04
+        assert_eq!(
+            occs_wn[1],
+            Utc.with_ymd_and_hms(2027, 1, 4, 10, 0, 0).unwrap()
+        );
+
+        // BYSETPOS: last weekday of each month
+        let rule_pos =
+            RRule::parse("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;COUNT=2").unwrap();
+        let occs_pos = rule_pos.expand(dt, None);
+        assert_eq!(occs_pos.len(), 2);
+        // Jan 2026 last weekday is Fri Jan 30; Feb 2026 last weekday is Fri Feb 27
+        assert_eq!(
+            occs_pos[0],
+            Utc.with_ymd_and_hms(2026, 1, 30, 8, 0, 0).unwrap()
+        );
+        assert_eq!(
+            occs_pos[1],
+            Utc.with_ymd_and_hms(2026, 2, 27, 8, 0, 0).unwrap()
+        );
+
+        // HOURLY with INTERVAL=3
+        let rule_hr = RRule::parse("FREQ=HOURLY;INTERVAL=3;COUNT=3").unwrap();
+        let occs_hr = rule_hr.expand(dt, None);
+        assert_eq!(occs_hr.len(), 3);
+        assert_eq!(
+            occs_hr[1],
+            Utc.with_ymd_and_hms(2026, 1, 1, 11, 0, 0).unwrap()
+        );
+        assert_eq!(
+            occs_hr[2],
+            Utc.with_ymd_and_hms(2026, 1, 1, 14, 0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn expands_calendar_data_for_range_and_filters_vtodo_vjournal() {
+        let raw = "BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Mailox//Test//EN
+BEGIN:VEVENT
+UID:exp-1@mailox.local
+DTSTART:20260302T100000Z
+DTEND:20260302T110000Z
+RRULE:FREQ=DAILY;COUNT=5
+SUMMARY:Daily Sync
+END:VEVENT
+END:VCALENDAR
+";
+        let cal = ICalendar::parse(raw).unwrap();
+        let expanded = cal.expand_for_range(
+            Utc.with_ymd_and_hms(2026, 3, 3, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 3, 6, 0, 0, 0).unwrap(),
+        );
+        // Should contain 3 concrete VEVENT instances (Mar 3, Mar 4, Mar 5), no RRULE, each with RECURRENCE-ID.
+        assert_eq!(expanded.components.len(), 3);
+        for c in &expanded.components {
+            assert!(c.property("RRULE").is_none());
+            assert!(c.property("RECURRENCE-ID").is_some());
+        }
+
+        // VTODO with DUE only (no DTSTART)
+        let todo_raw = "BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Mailox//Test//EN
+BEGIN:VTODO
+UID:todo-1@mailox.local
+DUE:20260410T170000Z
+SUMMARY:Ship davbay
+END:VTODO
+END:VCALENDAR
+";
+        let todo_cal = ICalendar::parse(todo_raw).unwrap();
+        assert!(todo_cal.matches_time_range(
+            Some("VTODO"),
+            Some(Utc.with_ymd_and_hms(2026, 4, 10, 0, 0, 0).unwrap()),
+            Some(Utc.with_ymd_and_hms(2026, 4, 11, 0, 0, 0).unwrap()),
+        ));
+        assert!(!todo_cal.matches_time_range(
+            Some("VTODO"),
+            Some(Utc.with_ymd_and_hms(2026, 4, 12, 0, 0, 0).unwrap()),
+            Some(Utc.with_ymd_and_hms(2026, 4, 13, 0, 0, 0).unwrap()),
+        ));
+
+        // VJOURNAL with DTSTART
+        let journal_raw = "BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Mailox//Test//EN
+BEGIN:VJOURNAL
+UID:j-1@mailox.local
+DTSTART:20260501T090000Z
+SUMMARY:Release Notes
+END:VJOURNAL
+END:VCALENDAR
+";
+        let journal_cal = ICalendar::parse(journal_raw).unwrap();
+        assert!(journal_cal.matches_time_range(
+            Some("VJOURNAL"),
+            Some(Utc.with_ymd_and_hms(2026, 5, 1, 0, 0, 0).unwrap()),
+            Some(Utc.with_ymd_and_hms(2026, 5, 2, 0, 0, 0).unwrap()),
+        ));
+    }
 }

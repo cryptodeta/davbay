@@ -1,11 +1,12 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::error::StoreError;
 use crate::models::{
-    AclEntry, AclPrivilege, Collection, CollectionKind, CollectionPatch, DavObject, NewCollection,
-    NewObject, NewPrincipal, NewScheduleMessage, Principal, PutCondition, PutOutcome,
-    ScheduleBoxKind, ScheduleMessage, SyncChange,
+    AclEntry, AclPrivilege, Collection, CollectionKind, CollectionPatch, DavLock, DavObject,
+    DelegatedCollection, NewCollection, NewLock, NewObject, NewPrincipal, NewScheduleMessage,
+    Principal, PutCondition, PutOutcome, ScheduleBoxKind, ScheduleMessage, SyncChange,
 };
 
 /// Async storage abstraction for `davbay`.
@@ -22,6 +23,7 @@ pub trait DavStore: Send + Sync {
     async fn get_principal_by_email(&self, email: &str) -> Result<Principal, StoreError>;
     async fn get_principal_by_id(&self, id: Uuid) -> Result<Principal, StoreError>;
     async fn list_principals(&self) -> Result<Vec<Principal>, StoreError>;
+    async fn search_principals(&self, query: &str) -> Result<Vec<Principal>, StoreError>;
 
     /// Convenience helper: create a principal along with default `default` calendar and
     /// `contacts` address book collections.
@@ -93,6 +95,27 @@ pub trait DavStore: Send + Sync {
         href_name: &str,
     ) -> Result<DavObject, StoreError>;
     async fn list_objects(&self, collection_id: Uuid) -> Result<Vec<DavObject>, StoreError>;
+    async fn find_object_by_uid(
+        &self,
+        collection_id: Uuid,
+        uid: &str,
+    ) -> Result<Option<DavObject>, StoreError>;
+    async fn copy_object(
+        &self,
+        src_collection_id: Uuid,
+        src_href: &str,
+        dst_collection_id: Uuid,
+        dst_href: &str,
+        overwrite: bool,
+    ) -> Result<PutOutcome, StoreError>;
+    async fn move_object(
+        &self,
+        src_collection_id: Uuid,
+        src_href: &str,
+        dst_collection_id: Uuid,
+        dst_href: &str,
+        overwrite: bool,
+    ) -> Result<PutOutcome, StoreError>;
     async fn put_object(
         &self,
         input: NewObject,
@@ -118,7 +141,16 @@ pub trait DavStore: Send + Sync {
     // -- ACLs (RFC 3744) --
 
     async fn set_acl(&self, entry: AclEntry) -> Result<(), StoreError>;
+    async fn replace_acls(
+        &self,
+        collection_id: Uuid,
+        entries: Vec<AclEntry>,
+    ) -> Result<Vec<AclEntry>, StoreError>;
     async fn get_acls(&self, collection_id: Uuid) -> Result<Vec<AclEntry>, StoreError>;
+    async fn list_delegated_collections(
+        &self,
+        grantee_principal_id: Uuid,
+    ) -> Result<Vec<DelegatedCollection>, StoreError>;
     async fn check_privilege(
         &self,
         collection_id: Uuid,
@@ -149,4 +181,15 @@ pub trait DavStore: Send + Sync {
         box_kind: ScheduleBoxKind,
         id: Uuid,
     ) -> Result<(), StoreError>;
+
+    // -- WebDAV Locks (RFC 4918) --
+
+    async fn create_lock(&self, lock: NewLock) -> Result<DavLock, StoreError>;
+    async fn get_locks(&self, resource_path: &str) -> Result<Vec<DavLock>, StoreError>;
+    async fn refresh_lock(
+        &self,
+        token: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<DavLock, StoreError>;
+    async fn delete_lock(&self, token: &str) -> Result<(), StoreError>;
 }

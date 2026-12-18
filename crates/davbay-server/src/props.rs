@@ -1,11 +1,101 @@
+use chrono::Utc;
 use davbay_store::{
-    format_sync_token, Collection, CollectionKind, DavObject, Principal, ScheduleBoxKind,
-    ScheduleMessage,
+    compute_schedule_tag, format_sync_token, Collection, CollectionKind, DavLock, DavObject,
+    LockScope, Principal, ScheduleBoxKind, ScheduleMessage,
 };
 use davbay_xml::{
-    DavResponse, PropStat, PropValue, PropertyName, PropfindRequest, ResourceTypeKind,
-    NS_APPLE_ICAL, NS_CALDAV, NS_CARDDAV, NS_CS, NS_DAV,
+    AceXml, ActiveLockXml, DavResponse, PropStat, PropValue, PropertyName, PropfindRequest,
+    ResourceTypeKind, NS_APPLE_ICAL, NS_CALDAV, NS_CARDDAV, NS_CS, NS_DAV,
 };
+
+/// Convert stored `DavLock`s into XML `ActiveLockXml` descriptors.
+pub fn to_active_locks_xml(locks: &[DavLock]) -> Vec<ActiveLockXml> {
+    let now = Utc::now();
+    locks
+        .iter()
+        .map(|l| {
+            let secs = (l.expires_at - now).num_seconds().max(0);
+            ActiveLockXml {
+                scope_exclusive: l.scope == LockScope::Exclusive,
+                depth: l.depth.clone(),
+                owner: l.owner_label.clone(),
+                timeout_seconds: u64::try_from(secs).unwrap_or(0),
+                token: l.token.clone(),
+            }
+        })
+        .collect()
+}
+
+/// Build a `PROPFIND` response for the principals collection (`/dav/principals/`).
+pub fn principals_collection_response(base: &str, req: &PropfindRequest) -> DavResponse {
+    let href = format!("{base}/principals/");
+    let defaults = [
+        PropertyName::dav("resourcetype"),
+        PropertyName::dav("displayname"),
+        PropertyName::dav("supported-report-set"),
+    ];
+    let reports = vec![
+        PropertyName::dav("principal-property-search"),
+        PropertyName::dav("principal-search-property-set"),
+    ];
+    let stats = build_propstats(req, &defaults, |p| {
+        match (p.namespace.as_str(), p.local_name.as_str()) {
+            (NS_DAV, "resourcetype") => {
+                Some(PropValue::ResourceType(vec![ResourceTypeKind::Collection]))
+            }
+            (NS_DAV, "displayname") => Some(PropValue::Text(p.clone(), "Principals".into())),
+            (NS_DAV, "supported-report-set") => {
+                Some(PropValue::SupportedReportSet(reports.clone()))
+            }
+            _ => None,
+        }
+    });
+    DavResponse::with_propstats(href, stats)
+}
+
+/// Build a `PROPFIND` response for Apple Calendar proxy delegation sub-resources
+/// (`/dav/principals/{username}/calendar-proxy-read/` or `calendar-proxy-write/`).
+pub fn calendar_proxy_response(
+    base: &str,
+    username: &str,
+    is_write: bool,
+    member_hrefs: &[String],
+    req: &PropfindRequest,
+) -> DavResponse {
+    let seg = if is_write {
+        "calendar-proxy-write"
+    } else {
+        "calendar-proxy-read"
+    };
+    let href = format!("{base}/principals/{username}/{seg}/");
+    let rt = if is_write {
+        ResourceTypeKind::CalendarProxyWrite
+    } else {
+        ResourceTypeKind::CalendarProxyRead
+    };
+    let defaults = [
+        PropertyName::dav("resourcetype"),
+        PropertyName::dav("displayname"),
+        PropertyName::dav("group-member-set"),
+    ];
+    let stats = build_propstats(req, &defaults, |p| {
+        match (p.namespace.as_str(), p.local_name.as_str()) {
+            (NS_DAV, "resourcetype") => Some(PropValue::ResourceType(vec![
+                ResourceTypeKind::Collection,
+                ResourceTypeKind::Principal,
+                rt,
+            ])),
+            (NS_DAV, "displayname") => {
+                Some(PropValue::Text(p.clone(), format!("{username} {seg}")))
+            }
+            (NS_DAV, "group-member-set") => {
+                Some(PropValue::Hrefs(p.clone(), member_hrefs.to_vec()))
+            }
+            _ => None,
+        }
+    });
+    DavResponse::with_propstats(href, stats)
+}
 
 fn build_propstats<F>(
     req: &PropfindRequest,
@@ -73,6 +163,17 @@ pub fn root_response(base: &str, username: &str, req: &PropfindRequest) -> DavRe
 
 /// Build a `PROPFIND` response for a user principal (`/dav/principals/{username}/`).
 pub fn principal_response(base: &str, principal: &Principal, req: &PropfindRequest) -> DavResponse {
+    principal_response_with_delegation(base, principal, &[], &[], req)
+}
+
+/// Build a `PROPFIND` response for a user principal including Apple Calendar delegation properties.
+pub fn principal_response_with_delegation(
+    base: &str,
+    principal: &Principal,
+    read_for_hrefs: &[String],
+    write_for_hrefs: &[String],
+    req: &PropfindRequest,
+) -> DavResponse {
     let href = format!("{base}/principals/{}/", principal.username);
     let cal_home = format!("{base}/calendars/{}/", principal.username);
     let ab_home = format!("{base}/addressbooks/{}/", principal.username);
@@ -117,6 +218,19 @@ pub fn principal_response(base: &str, principal: &Principal, req: &PropfindReque
             (NS_CARDDAV, "addressbook-home-set") => {
                 Some(PropValue::Href(p.clone(), ab_home.clone()))
             }
+            (NS_DAV, "principal-collection-set") => {
+                Some(PropValue::Href(p.clone(), format!("{base}/principals/")))
+            }
+            (NS_CS, "calendar-proxy-read-for") => {
+                Some(PropValue::Hrefs(p.clone(), read_for_hrefs.to_vec()))
+            }
+            (NS_CS, "calendar-proxy-write-for") => {
+                Some(PropValue::Hrefs(p.clone(), write_for_hrefs.to_vec()))
+            }
+            (NS_DAV, "supported-report-set") => Some(PropValue::SupportedReportSet(vec![
+                PropertyName::dav("principal-property-search"),
+                PropertyName::dav("principal-search-property-set"),
+            ])),
             _ => None,
         }
     });
@@ -166,6 +280,19 @@ pub fn collection_response(
     username: &str,
     col: &Collection,
     privileges: &[String],
+    req: &PropfindRequest,
+) -> DavResponse {
+    collection_response_full(base, username, col, privileges, &[], &[], req)
+}
+
+/// Build a `PROPFIND` response for a collection including RFC 3744 `acl` and RFC 4918 `lockdiscovery`.
+pub fn collection_response_full(
+    base: &str,
+    username: &str,
+    col: &Collection,
+    privileges: &[String],
+    aces: &[AceXml],
+    locks: &[DavLock],
     req: &PropfindRequest,
 ) -> DavResponse {
     let href = format!(
@@ -235,6 +362,9 @@ pub fn collection_response(
             (NS_DAV, "current-user-privilege-set") => {
                 Some(PropValue::CurrentUserPrivilegeSet(privileges.to_vec()))
             }
+            (NS_DAV, "acl") => Some(PropValue::Acl(aces.to_vec())),
+            (NS_DAV, "supportedlock") => Some(PropValue::SupportedLock),
+            (NS_DAV, "lockdiscovery") => Some(PropValue::LockDiscovery(to_active_locks_xml(locks))),
             (NS_CALDAV, "supported-calendar-component-set")
                 if col.kind == CollectionKind::Calendar =>
             {
@@ -271,6 +401,22 @@ pub fn object_response(
     obj: &DavObject,
     req: &PropfindRequest,
 ) -> DavResponse {
+    object_response_full(base, username, kind, slug, obj, None, &[], req)
+}
+
+/// Build a `PROPFIND` or `REPORT` response for a single object with optional transformed
+/// `calendar-data` (for RFC 4791 `<C:expand>` / `<C:limit-recurrence-set>`) and active locks.
+#[allow(clippy::too_many_arguments)]
+pub fn object_response_full(
+    base: &str,
+    username: &str,
+    kind: CollectionKind,
+    slug: &str,
+    obj: &DavObject,
+    data_override: Option<&str>,
+    locks: &[DavLock],
+    req: &PropfindRequest,
+) -> DavResponse {
     let href = format!(
         "{base}/{}/{username}/{slug}/{}",
         kind.path_segment(),
@@ -295,11 +441,18 @@ pub fn object_response(
             }
             (NS_DAV, "resourcetype") => Some(PropValue::ResourceType(Vec::new())),
             (NS_CALDAV, "calendar-data") if kind == CollectionKind::Calendar => {
-                Some(PropValue::CData(p.clone(), obj.data.clone()))
+                let payload = data_override.unwrap_or(&obj.data);
+                Some(PropValue::CData(p.clone(), payload.to_owned()))
+            }
+            (NS_CALDAV, "schedule-tag") if kind == CollectionKind::Calendar => {
+                Some(PropValue::Text(p.clone(), compute_schedule_tag(&obj.data)))
             }
             (NS_CARDDAV, "address-data") if kind == CollectionKind::Addressbook => {
-                Some(PropValue::CData(p.clone(), obj.data.clone()))
+                let payload = data_override.unwrap_or(&obj.data);
+                Some(PropValue::CData(p.clone(), payload.to_owned()))
             }
+            (NS_DAV, "supportedlock") => Some(PropValue::SupportedLock),
+            (NS_DAV, "lockdiscovery") => Some(PropValue::LockDiscovery(to_active_locks_xml(locks))),
             _ => None,
         }
     });

@@ -10,10 +10,12 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use davbay_server::{
-    build_router, hash_password_argon2id, AppState, ServerConfig, StaticAuthenticator,
+    build_router, hash_password_argon2id, AppState, CompositeAuthBackend, PgAuthBackend,
+    ServerConfig, StaticAuthenticator,
 };
 use davbay_store::{
     DavStore, InMemoryDavStore, NewPrincipal, PgDavStore, StoreError, INITIAL_MIGRATION_SQL,
+    SECOND_MIGRATION_SQL,
 };
 
 use crate::config::{AppConfig, BootstrapPrincipal};
@@ -145,8 +147,10 @@ async fn main() -> Result<()> {
                     .migrate()
                     .await
                     .context("failed to run PostgreSQL migrations")?;
-                let auth = bootstrap_principals(&store, &cfg.principals, auth).await?;
-                let router = build_router(AppState::new(store, auth, server_cfg));
+                let static_auth = bootstrap_principals(&store, &cfg.principals, auth).await?;
+                let pg_auth = PgAuthBackend::new(store.pool().clone());
+                let combined_auth = CompositeAuthBackend::new(pg_auth, static_auth);
+                let router = build_router(AppState::new(store, combined_auth, server_cfg));
                 info!(addr = %bind_addr, backend = "postgres", "davbay listening");
                 axum::serve(listener, router)
                     .with_graceful_shutdown(shutdown_signal())
@@ -180,7 +184,10 @@ async fn main() -> Result<()> {
             );
         }
         Commands::Migration => {
-            print!("{INITIAL_MIGRATION_SQL}");
+            print!(
+                "{INITIAL_MIGRATION_SQL}
+{SECOND_MIGRATION_SQL}"
+            );
         }
         Commands::HashPassword { password } => {
             let hash = hash_password_argon2id(&password)?;

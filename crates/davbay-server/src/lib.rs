@@ -5,6 +5,7 @@
 pub mod auth;
 pub mod error;
 pub mod handlers;
+pub mod imip;
 pub mod props;
 
 use std::sync::Arc;
@@ -21,10 +22,12 @@ use tracing::Instrument;
 use davbay_store::DavStore;
 
 pub use auth::{
-    hash_password_argon2id, verify_password_argon2id, Argon2Authenticator, AuthCredentials,
-    AuthError, Authenticator, DavAuthBackend, StaticAuthenticator,
+    hash_bearer_token, hash_password_argon2id, verify_password_argon2id, Argon2Authenticator,
+    AuthCredentials, AuthError, Authenticator, CompositeAuthBackend, DavAuthBackend, PgAuthBackend,
+    StaticAuthenticator,
 };
 pub use error::ServerError;
+pub use imip::{ImipMailer, ImipMessage, NoopImipMailer, RecordingImipMailer, WebhookImipMailer};
 
 /// Configuration options for the HTTP/WebDAV server.
 #[derive(Debug, Clone)]
@@ -56,15 +59,32 @@ pub struct AppState<S, A> {
     pub store: S,
     pub auth: A,
     pub config: ServerConfig,
+    pub imip: Arc<dyn ImipMailer>,
 }
 
 impl<S, A> AppState<S, A> {
-    /// Create a new `AppState` wrapped in an `Arc`.
+    /// Create a new `AppState` wrapped in an `Arc` with the default `NoopImipMailer`.
     pub fn new(store: S, auth: A, config: ServerConfig) -> Arc<Self> {
         Arc::new(Self {
             store,
             auth,
             config,
+            imip: Arc::new(NoopImipMailer),
+        })
+    }
+
+    /// Create a new `AppState` with a custom RFC 6047 `ImipMailer` for external attendees.
+    pub fn with_imip_mailer(
+        store: S,
+        auth: A,
+        config: ServerConfig,
+        imip: Arc<dyn ImipMailer>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            auth,
+            config,
+            imip,
         })
     }
 }
@@ -117,8 +137,32 @@ where
         .route(&base, any(handlers::dav_root::<S, A>))
         .route(&base_slash, any(handlers::dav_root::<S, A>))
         .route(
+            &format!("{base}/principals"),
+            any(handlers::principals_collection::<S, A>),
+        )
+        .route(
+            &format!("{base}/principals/"),
+            any(handlers::principals_collection::<S, A>),
+        )
+        .route(
             &format!("{base}/principals/{{username}}"),
             any(handlers::principal_resource::<S, A>),
+        )
+        .route(
+            &format!("{base}/principals/{{username}}/calendar-proxy-read"),
+            any(handlers::calendar_proxy_read::<S, A>),
+        )
+        .route(
+            &format!("{base}/principals/{{username}}/calendar-proxy-read/"),
+            any(handlers::calendar_proxy_read::<S, A>),
+        )
+        .route(
+            &format!("{base}/principals/{{username}}/calendar-proxy-write"),
+            any(handlers::calendar_proxy_write::<S, A>),
+        )
+        .route(
+            &format!("{base}/principals/{{username}}/calendar-proxy-write/"),
+            any(handlers::calendar_proxy_write::<S, A>),
         )
         .route(
             &format!("{base}/principals/{{username}}/"),

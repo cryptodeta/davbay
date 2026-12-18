@@ -1,6 +1,6 @@
 [package]
 name = "davbay-server"
-description = "Async Axum WebDAV, CalDAV, and CardDAV HTTP server"
+description = "Async Axum WebDAV, CalDAV, CardDAV, and RFC 6638 Scheduling HTTP server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,9 +13,12 @@ workspace = true
 
 [dependencies]
 davbay-xml.workspace = true
+davbay-ical.workspace = true
+davbay-vcard.workspace = true
 davbay-formats.workspace = true
 davbay-store.workspace = true
 
+argon2.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
@@ -31,4 +34,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
+reqwest.workspace = true
 tower.workspace = true

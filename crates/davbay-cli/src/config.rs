@@ -1,16 +1,19 @@
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::Path;
 
 use serde::Deserialize;
 use thiserror::Error;
 
-/// Configuration loading errors.
+/// Configuration loading and validation errors.
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("failed to read config file: {0}")]
     Io(#[from] std::io::Error),
     #[error("failed to parse TOML config: {0}")]
     Toml(#[from] toml::de::Error),
+    #[error("invalid configuration: {0}")]
+    Validation(String),
 }
 
 /// Top-level `davbay.toml` configuration schema.
@@ -28,6 +31,7 @@ pub struct AppConfig {
     pub principals: Vec<BootstrapPrincipal>,
 }
 
+/// HTTP server bind, path, body limit, and timeout settings.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerSection {
     #[serde(default = "default_bind")]
@@ -36,6 +40,8 @@ pub struct ServerSection {
     pub base_path: String,
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
+    #[serde(default = "default_request_timeout_secs")]
+    pub request_timeout_secs: u64,
 }
 
 impl Default for ServerSection {
@@ -44,10 +50,12 @@ impl Default for ServerSection {
             bind: default_bind(),
             base_path: default_base_path(),
             max_body_bytes: default_max_body_bytes(),
+            request_timeout_secs: default_request_timeout_secs(),
         }
     }
 }
 
+/// Tracing subscriber filter and output format settings.
 #[derive(Debug, Clone, Deserialize)]
 pub struct LoggingSection {
     #[serde(default = "default_log_filter")]
@@ -65,6 +73,7 @@ impl Default for LoggingSection {
     }
 }
 
+/// Storage backend settings (`memory` or `postgres`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct StorageSection {
     #[serde(default = "default_backend")]
@@ -84,6 +93,7 @@ impl Default for StorageSection {
     }
 }
 
+/// Authentication realm and optional static Bearer tokens.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AuthSection {
     #[serde(default = "default_realm")]
@@ -101,6 +111,7 @@ impl Default for AuthSection {
     }
 }
 
+/// Bootstrap principal provisioned on startup (supports Argon2id `$argon2id$...` hashes or dev passwords).
 #[derive(Debug, Clone, Deserialize)]
 pub struct BootstrapPrincipal {
     pub username: String,
@@ -119,6 +130,9 @@ fn default_base_path() -> String {
 }
 fn default_max_body_bytes() -> usize {
     10 * 1024 * 1024
+}
+fn default_request_timeout_secs() -> u64 {
+    30
 }
 fn default_log_filter() -> String {
     "info,davbay_server=debug".into()
@@ -140,12 +154,66 @@ fn default_true() -> bool {
 }
 
 impl AppConfig {
-    /// Load configuration from a TOML file if provided, otherwise return defaults.
+    /// Load configuration from a TOML file if provided, otherwise return defaults,
+    /// then validate all settings before startup.
     pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
-        let Some(p) = path else {
-            return Ok(Self::default());
+        let cfg = match path {
+            Some(p) => {
+                let raw = std::fs::read_to_string(p)?;
+                toml::from_str(&raw)?
+            }
+            None => Self::default(),
         };
-        let raw = std::fs::read_to_string(p)?;
-        Ok(toml::from_str(&raw)?)
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validate all configuration invariants at startup.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.server.bind.parse::<SocketAddr>().is_err() {
+            return Err(ConfigError::Validation(format!(
+                "server.bind must be a valid host:port socket address, got '{}'",
+                self.server.bind
+            )));
+        }
+        if !self.server.base_path.starts_with('/') {
+            return Err(ConfigError::Validation(format!(
+                "server.base_path must start with '/', got '{}'",
+                self.server.base_path
+            )));
+        }
+        if self.server.max_body_bytes == 0 || self.server.max_body_bytes > 256 * 1024 * 1024 {
+            return Err(ConfigError::Validation(format!(
+                "server.max_body_bytes must be between 1 and 268435456, got {}",
+                self.server.max_body_bytes
+            )));
+        }
+        if self.server.request_timeout_secs == 0 {
+            return Err(ConfigError::Validation(
+                "server.request_timeout_secs must be >= 1".into(),
+            ));
+        }
+        match self.storage.backend.as_str() {
+            "memory" => {}
+            "postgres" => {
+                let url = self.storage.database_url.as_deref().unwrap_or("");
+                if !url.starts_with("postgres://") && !url.starts_with("postgresql://") {
+                    return Err(ConfigError::Validation(
+                        "storage.database_url must be a postgres:// or postgresql:// URI when backend = 'postgres'".into(),
+                    ));
+                }
+                if self.storage.max_connections == 0 {
+                    return Err(ConfigError::Validation(
+                        "storage.max_connections must be >= 1".into(),
+                    ));
+                }
+            }
+            other => {
+                return Err(ConfigError::Validation(format!(
+                    "unsupported storage.backend '{other}' (expected 'memory' or 'postgres')"
+                )));
+            }
+        }
+        Ok(())
     }
 }

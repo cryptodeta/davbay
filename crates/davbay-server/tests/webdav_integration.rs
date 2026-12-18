@@ -6,7 +6,7 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 use davbay_server::{build_router, AppState, ServerConfig, StaticAuthenticator};
-use davbay_store::MemoryStore;
+use davbay_store::{DavStore, MemoryStore};
 
 fn basic_auth(user: &str, pass: &str) -> String {
     format!("Basic {}", STANDARD.encode(format!("{user}:{pass}")))

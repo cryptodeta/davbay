@@ -4,21 +4,65 @@ use uuid::Uuid;
 use crate::error::StoreError;
 use crate::models::{
     AclEntry, AclPrivilege, Collection, CollectionKind, CollectionPatch, DavObject, NewCollection,
-    NewObject, NewPrincipal, Principal, PutCondition, PutOutcome, SyncChange,
+    NewObject, NewPrincipal, NewScheduleMessage, Principal, PutCondition, PutOutcome,
+    ScheduleBoxKind, ScheduleMessage, SyncChange,
 };
 
 /// Async storage abstraction for `davbay`.
 ///
 /// Implementations must enforce atomic ETag concurrency checks (`If-Match` / `If-None-Match`),
-/// monotonic `sync_token` / `ctag` updates on every collection mutation, and RFC 6578 tombstones.
+/// monotonic `sync_token` / `ctag` updates on every collection mutation, RFC 6578 tombstones,
+/// RFC 3744 ACL checks, and RFC 6638 scheduling inbox/outbox storage.
 #[async_trait]
 pub trait DavStore: Send + Sync {
     // -- Principals --
 
     async fn create_principal(&self, input: NewPrincipal) -> Result<Principal, StoreError>;
     async fn get_principal_by_username(&self, username: &str) -> Result<Principal, StoreError>;
+    async fn get_principal_by_email(&self, email: &str) -> Result<Principal, StoreError>;
     async fn get_principal_by_id(&self, id: Uuid) -> Result<Principal, StoreError>;
     async fn list_principals(&self) -> Result<Vec<Principal>, StoreError>;
+
+    /// Convenience helper: create a principal along with default `default` calendar and
+    /// `contacts` address book collections.
+    async fn provision_principal_with_defaults(
+        &self,
+        username: &str,
+        display_name: &str,
+        email: &str,
+    ) -> Result<Principal, StoreError> {
+        let principal = self
+            .create_principal(NewPrincipal {
+                username: username.to_owned(),
+                display_name: display_name.to_owned(),
+                email: email.to_owned(),
+            })
+            .await?;
+
+        self.create_collection(NewCollection {
+            owner_id: principal.id,
+            kind: CollectionKind::Calendar,
+            slug: "default".into(),
+            display_name: "Personal".into(),
+            description: Some("Default personal calendar".into()),
+            color: Some("#0E61B9FF".into()),
+            supported_components: vec!["VEVENT".into(), "VTODO".into()],
+        })
+        .await?;
+
+        self.create_collection(NewCollection {
+            owner_id: principal.id,
+            kind: CollectionKind::Addressbook,
+            slug: "contacts".into(),
+            display_name: "Contacts".into(),
+            description: Some("Default address book".into()),
+            color: None,
+            supported_components: Vec::new(),
+        })
+        .await?;
+
+        Ok(principal)
+    }
 
     // -- Collections --
 
@@ -81,4 +125,28 @@ pub trait DavStore: Send + Sync {
         principal_id: Uuid,
         privilege: AclPrivilege,
     ) -> Result<bool, StoreError>;
+
+    // -- CalDAV Scheduling (RFC 6638) --
+
+    async fn create_schedule_message(
+        &self,
+        msg: NewScheduleMessage,
+    ) -> Result<ScheduleMessage, StoreError>;
+    async fn list_schedule_messages(
+        &self,
+        principal_id: Uuid,
+        box_kind: ScheduleBoxKind,
+    ) -> Result<Vec<ScheduleMessage>, StoreError>;
+    async fn get_schedule_message(
+        &self,
+        principal_id: Uuid,
+        box_kind: ScheduleBoxKind,
+        id: Uuid,
+    ) -> Result<ScheduleMessage, StoreError>;
+    async fn delete_schedule_message(
+        &self,
+        principal_id: Uuid,
+        box_kind: ScheduleBoxKind,
+        id: Uuid,
+    ) -> Result<(), StoreError>;
 }

@@ -1,12 +1,15 @@
-//! iCalendar (RFC 5545) and vCard (RFC 6350 / 3.0 & 4.0) parser, validator,
-//! and metadata extractor for `davbay`.
+//! Unified re-export of `davbay-ical` (RFC 5545 iCalendar + RRULE + VFREEBUSY)
+//! and `davbay-vcard` (RFC 6350 / RFC 2426 vCard + CardDAV filters).
 
-pub mod error;
-pub mod ical;
-pub mod lines;
-pub mod vcard;
+pub use davbay_ical as ical;
+pub use davbay_vcard as vcard;
 
-pub use error::FormatError;
-pub use ical::{parse_ical_datetime, ICalComponent, ICalComponentKind, ICalendar};
-pub use lines::{parse_content_lines, unfold_lines, ContentLine};
-pub use vcard::{VCard, VCardVersion};
+pub use davbay_ical::{
+    build_free_busy_calendar, compute_busy_intervals, format_ical_utc, parse_ical_datetime,
+    parse_ical_duration, BusyInterval, BusyType, ComponentKind, ICalendar, IcalComponent,
+    IcalDateTime, IcalError, Occurrence, RRule, RecurrenceOverride,
+};
+pub use davbay_vcard::{
+    CardFilter, FilterTest, MatchType, ParamFilter, PropFilter, TextMatch, VCard, VCardError,
+    VCardProperty, VCardVersion,
+};

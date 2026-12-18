@@ -19,6 +19,7 @@ workspace = true
 davbay-store.workspace = true
 davbay-server.workspace = true
 
+anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
 serde.workspace = true

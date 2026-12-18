@@ -1,6 +1,6 @@
 [package]
 name = "davbay-formats"
-description = "iCalendar (RFC 5545) and vCard (RFC 6350) parser, validator, and metadata extractor"
+description = "Unified facade re-exporting davbay-ical (RFC 5545) and davbay-vcard (RFC 6350 / RFC 2426)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,5 +12,5 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-chrono.workspace = true
-thiserror.workspace = true
+davbay-ical.workspace = true
+davbay-vcard.workspace = true

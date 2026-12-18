@@ -36,6 +36,51 @@ pub struct TimeRange {
     pub end: Option<String>,
 }
 
+/// Logical test combinator (`anyof` vs `allof`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum XmlFilterTest {
+    #[default]
+    AnyOf,
+    AllOf,
+}
+
+/// Text match operator (`contains`, `equals`, `starts-with`, `ends-with`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum XmlMatchType {
+    #[default]
+    Contains,
+    Equals,
+    StartsWith,
+    EndsWith,
+}
+
+/// Parsed `<text-match>` element for CalDAV or CardDAV queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XmlTextMatch {
+    pub value: String,
+    pub match_type: XmlMatchType,
+    pub negate_condition: bool,
+    pub collation: Option<String>,
+}
+
+/// Parsed `<param-filter>` element for CalDAV or CardDAV queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XmlParamFilter {
+    pub name: String,
+    pub is_not_defined: bool,
+    pub text_match: Option<XmlTextMatch>,
+}
+
+/// Parsed `<prop-filter>` element for CalDAV or CardDAV queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XmlPropFilter {
+    pub name: String,
+    pub test: XmlFilterTest,
+    pub is_not_defined: bool,
+    pub param_filters: Vec<XmlParamFilter>,
+    pub text_matches: Vec<XmlTextMatch>,
+}
+
 /// Filter criteria extracted from a CalDAV `calendar-query` report.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CalendarFilter {
@@ -43,18 +88,20 @@ pub struct CalendarFilter {
     pub component: Option<String>,
     /// Optional time range filter.
     pub time_range: Option<TimeRange>,
+    /// Optional property filters inside the component filter.
+    pub prop_filters: Vec<XmlPropFilter>,
 }
 
 /// Filter criteria extracted from a CardDAV `addressbook-query` report.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AddressbookFilter {
-    /// vCard property name to match (e.g. `FN`, `EMAIL`).
-    pub prop_name: Option<String>,
-    /// Optional substring text match.
-    pub text_match: Option<String>,
+    /// Logical combinator across `prop_filters` (`anyof` or `allof`).
+    pub test: XmlFilterTest,
+    /// Property filters extracted from `<CARD:prop-filter>`.
+    pub prop_filters: Vec<XmlPropFilter>,
 }
 
-/// Parsed `REPORT` request body covering CalDAV, CardDAV, and Sync Collection reports.
+/// Parsed `REPORT` request body covering CalDAV, CardDAV, Free-Busy, and Sync Collection reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReportRequest {
     /// CalDAV `calendar-query` (RFC 4791 §7.8).
@@ -67,6 +114,8 @@ pub enum ReportRequest {
         props: Vec<PropertyName>,
         hrefs: Vec<String>,
     },
+    /// CalDAV `free-busy-query` (RFC 4791 §7.10).
+    FreeBusyQuery { time_range: TimeRange },
     /// CardDAV `addressbook-query` (RFC 6352 §8.6).
     AddressbookQuery {
         props: Vec<PropertyName>,
@@ -129,6 +178,28 @@ fn attr_value(e: &BytesStart<'_>, target: &str) -> Result<Option<String>, XmlErr
     Ok(None)
 }
 
+fn parse_filter_test(raw: Option<&str>) -> XmlFilterTest {
+    match raw.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("allof") => XmlFilterTest::AllOf,
+        _ => XmlFilterTest::AnyOf,
+    }
+}
+
+fn parse_match_type(raw: Option<&str>) -> XmlMatchType {
+    match raw.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("equals") => XmlMatchType::Equals,
+        Some(s) if s.eq_ignore_ascii_case("starts-with") => XmlMatchType::StartsWith,
+        Some(s) if s.eq_ignore_ascii_case("ends-with") => XmlMatchType::EndsWith,
+        _ => XmlMatchType::Contains,
+    }
+}
+
+fn parse_bool_yes_no(raw: Option<&str>) -> bool {
+    raw.is_some_and(|s| {
+        s.trim().eq_ignore_ascii_case("yes") || s.trim().eq_ignore_ascii_case("true")
+    })
+}
+
 /// Parse a WebDAV `PROPFIND` request body. An empty body defaults to `AllProp`.
 pub fn parse_propfind(xml: &[u8]) -> Result<PropfindRequest, XmlError> {
     if xml.iter().all(u8::is_ascii_whitespace) {
@@ -173,9 +244,10 @@ pub fn parse_propfind(xml: &[u8]) -> Result<PropfindRequest, XmlError> {
                         return Ok(PropfindRequest::AllProp);
                     }
                     return Err(XmlError::UnexpectedRoot(local));
-                }
-                if in_prop && prop_depth == 0 {
-                    props.push(PropertyName::new(ns, local));
+                } else if in_prop {
+                    if prop_depth == 0 {
+                        props.push(PropertyName::new(ns, local));
+                    }
                 } else if ns == NS_DAV && local == "allprop" {
                     return Ok(PropfindRequest::AllProp);
                 } else if ns == NS_DAV && local == "propname" {
@@ -190,10 +262,10 @@ pub fn parse_propfind(xml: &[u8]) -> Result<PropfindRequest, XmlError> {
                 };
                 let local_str = std::str::from_utf8(local.as_ref())?;
                 if in_prop {
-                    if prop_depth > 0 {
-                        prop_depth -= 1;
-                    } else if ns_str == NS_DAV && local_str == "prop" {
+                    if prop_depth == 0 && ns_str == NS_DAV && local_str == "prop" {
                         in_prop = false;
+                    } else {
+                        prop_depth = prop_depth.saturating_sub(1);
                     }
                 }
             }
@@ -206,24 +278,17 @@ pub fn parse_propfind(xml: &[u8]) -> Result<PropfindRequest, XmlError> {
     if !saw_root {
         return Ok(PropfindRequest::AllProp);
     }
-    if props.is_empty() {
-        Ok(PropfindRequest::AllProp)
-    } else {
-        Ok(PropfindRequest::Prop(props))
-    }
+
+    Ok(PropfindRequest::Prop(props))
 }
 
-/// Parse a WebDAV `PROPPATCH` request body.
+/// Parse a WebDAV `PROPPATCH` (`<D:propertyupdate>`) request body.
 pub fn parse_proppatch(xml: &[u8]) -> Result<ProppatchRequest, XmlError> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Copy, Clone, PartialEq, Eq)]
     enum Mode {
         None,
         Set,
         Remove,
-    }
-
-    if xml.iter().all(u8::is_ascii_whitespace) {
-        return Err(XmlError::InvalidStructure("empty PROPPATCH body".into()));
     }
 
     let mut reader = NsReader::from_reader(xml);
@@ -246,9 +311,9 @@ pub fn parse_proppatch(xml: &[u8]) -> Result<ProppatchRequest, XmlError> {
                         return Err(XmlError::UnexpectedRoot(local));
                     }
                     saw_root = true;
-                } else if ns == NS_DAV && local == "set" && mode == Mode::None {
+                } else if ns == NS_DAV && local == "set" && !in_prop {
                     mode = Mode::Set;
-                } else if ns == NS_DAV && local == "remove" && mode == Mode::None {
+                } else if ns == NS_DAV && local == "remove" && !in_prop {
                     mode = Mode::Remove;
                 } else if ns == NS_DAV && local == "prop" && mode != Mode::None && !in_prop {
                     in_prop = true;
@@ -281,19 +346,25 @@ pub fn parse_proppatch(xml: &[u8]) -> Result<ProppatchRequest, XmlError> {
                 };
                 let local_str = std::str::from_utf8(local.as_ref())?;
 
-                if let Some(ref prop) = current_prop {
-                    if prop.namespace == ns_str && prop.local_name == local_str {
-                        let pname = current_prop.take().expect("checked Some");
+                if let Some(pname) = current_prop.as_ref() {
+                    if pname.namespace == ns_str && pname.local_name == local_str {
+                        let pname = current_prop.take().ok_or_else(|| {
+                            XmlError::InvalidStructure("unexpected property end".into())
+                        })?;
                         match mode {
                             Mode::Set => {
-                                updates.push(PropUpdate::Set(pname, current_text.clone()));
+                                updates
+                                    .push(PropUpdate::Set(pname, current_text.trim().to_owned()));
                             }
                             Mode::Remove => updates.push(PropUpdate::Remove(pname)),
                             Mode::None => {}
                         }
                         current_text.clear();
+                        continue;
                     }
-                } else if ns_str == NS_DAV && local_str == "prop" && in_prop {
+                }
+
+                if ns_str == NS_DAV && local_str == "prop" && in_prop {
                     in_prop = false;
                 } else if ns_str == NS_DAV && (local_str == "set" || local_str == "remove") {
                     mode = Mode::None;
@@ -305,23 +376,26 @@ pub fn parse_proppatch(xml: &[u8]) -> Result<ProppatchRequest, XmlError> {
         buf.clear();
     }
 
+    if !saw_root {
+        return Err(XmlError::InvalidStructure(
+            "missing propertyupdate root".into(),
+        ));
+    }
+
     Ok(ProppatchRequest { updates })
 }
 
 /// Parse a WebDAV/CalDAV/CardDAV `REPORT` request body.
 pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Copy, Clone, PartialEq, Eq)]
     enum Kind {
         Unknown,
         CalendarQuery,
         CalendarMultiget,
+        FreeBusyQuery,
         AddressbookQuery,
         AddressbookMultiget,
         SyncCollection,
-    }
-
-    if xml.iter().all(u8::is_ascii_whitespace) {
-        return Err(XmlError::InvalidStructure("empty REPORT body".into()));
     }
 
     let mut reader = NsReader::from_reader(xml);
@@ -330,13 +404,18 @@ pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
 
     let mut kind = Kind::Unknown;
     let mut in_prop = false;
-    let mut props = Vec::new();
-    let mut hrefs = Vec::new();
-    let mut cal_filter = CalendarFilter::default();
-    let mut ab_filter = AddressbookFilter::default();
+    let mut props: Vec<PropertyName> = Vec::new();
+    let mut hrefs: Vec<String> = Vec::new();
     let mut sync_token: Option<String> = None;
     let mut sync_level: Option<String> = None;
     let mut limit: Option<usize> = None;
+    let mut cal_filter = CalendarFilter::default();
+    let mut fb_time_range = TimeRange::default();
+    let mut ab_filter = AddressbookFilter::default();
+
+    let mut current_prop_filter: Option<XmlPropFilter> = None;
+    let mut current_param_filter: Option<XmlParamFilter> = None;
+    let mut pending_text_match: Option<(XmlMatchType, bool, Option<String>)> = None;
 
     let mut capture_tag: Option<String> = None;
     let mut capture_buf = String::new();
@@ -349,6 +428,7 @@ pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
                     kind = match (ns.as_str(), local.as_str()) {
                         (NS_CALDAV, "calendar-query") => Kind::CalendarQuery,
                         (NS_CALDAV, "calendar-multiget") => Kind::CalendarMultiget,
+                        (NS_CALDAV, "free-busy-query") => Kind::FreeBusyQuery,
                         (NS_CARDDAV, "addressbook-query") => Kind::AddressbookQuery,
                         (NS_CARDDAV, "addressbook-multiget") => Kind::AddressbookMultiget,
                         (NS_DAV, "sync-collection") => Kind::SyncCollection,
@@ -358,17 +438,13 @@ pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
                     props.push(PropertyName::new(ns, local));
                 } else if ns == NS_DAV && local == "prop" {
                     in_prop = true;
-                } else if ns == NS_DAV && local == "href" {
-                    capture_tag = Some("href".into());
-                    capture_buf.clear();
-                } else if ns == NS_DAV && local == "sync-token" {
-                    capture_tag = Some("sync-token".into());
-                    capture_buf.clear();
-                } else if ns == NS_DAV && local == "sync-level" {
-                    capture_tag = Some("sync-level".into());
-                    capture_buf.clear();
-                } else if ns == NS_DAV && local == "nresults" {
-                    capture_tag = Some("nresults".into());
+                } else if ns == NS_DAV
+                    && matches!(
+                        local.as_str(),
+                        "href" | "sync-token" | "sync-level" | "nresults"
+                    )
+                {
+                    capture_tag = Some(local);
                     capture_buf.clear();
                 } else if ns == NS_CALDAV && local == "comp-filter" {
                     if let Some(name) = attr_value(e, "name")? {
@@ -377,17 +453,48 @@ pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
                         }
                     }
                 } else if ns == NS_CALDAV && local == "time-range" {
-                    cal_filter.time_range = Some(TimeRange {
+                    let tr = TimeRange {
                         start: attr_value(e, "start")?,
                         end: attr_value(e, "end")?,
-                    });
-                } else if ns == NS_CARDDAV && local == "prop-filter" {
-                    if let Some(name) = attr_value(e, "name")? {
-                        ab_filter.prop_name = Some(name.to_ascii_uppercase());
+                    };
+                    if kind == Kind::FreeBusyQuery {
+                        fb_time_range = tr;
+                    } else {
+                        cal_filter.time_range = Some(tr);
                     }
-                } else if ns == NS_CARDDAV && local == "text-match" {
+                } else if ns == NS_CARDDAV && local == "filter" {
+                    ab_filter.test = parse_filter_test(attr_value(e, "test")?.as_deref());
+                } else if (ns == NS_CARDDAV || ns == NS_CALDAV) && local == "prop-filter" {
+                    if let Some(name) = attr_value(e, "name")? {
+                        current_prop_filter = Some(XmlPropFilter {
+                            name: name.to_ascii_uppercase(),
+                            test: parse_filter_test(attr_value(e, "test")?.as_deref()),
+                            is_not_defined: false,
+                            param_filters: Vec::new(),
+                            text_matches: Vec::new(),
+                        });
+                    }
+                } else if (ns == NS_CARDDAV || ns == NS_CALDAV) && local == "param-filter" {
+                    if let Some(name) = attr_value(e, "name")? {
+                        current_param_filter = Some(XmlParamFilter {
+                            name: name.to_ascii_uppercase(),
+                            is_not_defined: false,
+                            text_match: None,
+                        });
+                    }
+                } else if (ns == NS_CARDDAV || ns == NS_CALDAV) && local == "text-match" {
+                    let match_type = parse_match_type(attr_value(e, "match-type")?.as_deref());
+                    let negate = parse_bool_yes_no(attr_value(e, "negate-condition")?.as_deref());
+                    let collation = attr_value(e, "collation")?;
+                    pending_text_match = Some((match_type, negate, collation));
                     capture_tag = Some("text-match".into());
                     capture_buf.clear();
+                } else if (ns == NS_CARDDAV || ns == NS_CALDAV) && local == "is-not-defined" {
+                    if let Some(ref mut pf) = current_param_filter {
+                        pf.is_not_defined = true;
+                    } else if let Some(ref mut pf) = current_prop_filter {
+                        pf.is_not_defined = true;
+                    }
                 }
             }
             Event::Empty(ref e) => {
@@ -401,13 +508,45 @@ pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
                         }
                     }
                 } else if ns == NS_CALDAV && local == "time-range" {
-                    cal_filter.time_range = Some(TimeRange {
+                    let tr = TimeRange {
                         start: attr_value(e, "start")?,
                         end: attr_value(e, "end")?,
-                    });
-                } else if ns == NS_CARDDAV && local == "prop-filter" {
+                    };
+                    if kind == Kind::FreeBusyQuery {
+                        fb_time_range = tr;
+                    } else {
+                        cal_filter.time_range = Some(tr);
+                    }
+                } else if (ns == NS_CARDDAV || ns == NS_CALDAV) && local == "prop-filter" {
                     if let Some(name) = attr_value(e, "name")? {
-                        ab_filter.prop_name = Some(name.to_ascii_uppercase());
+                        let pf = XmlPropFilter {
+                            name: name.to_ascii_uppercase(),
+                            test: parse_filter_test(attr_value(e, "test")?.as_deref()),
+                            is_not_defined: false,
+                            param_filters: Vec::new(),
+                            text_matches: Vec::new(),
+                        };
+                        if kind == Kind::AddressbookQuery {
+                            ab_filter.prop_filters.push(pf);
+                        } else {
+                            cal_filter.prop_filters.push(pf);
+                        }
+                    }
+                } else if (ns == NS_CARDDAV || ns == NS_CALDAV) && local == "param-filter" {
+                    if let Some(name) = attr_value(e, "name")? {
+                        if let Some(ref mut prop_f) = current_prop_filter {
+                            prop_f.param_filters.push(XmlParamFilter {
+                                name: name.to_ascii_uppercase(),
+                                is_not_defined: false,
+                                text_match: None,
+                            });
+                        }
+                    }
+                } else if (ns == NS_CARDDAV || ns == NS_CALDAV) && local == "is-not-defined" {
+                    if let Some(ref mut param_f) = current_param_filter {
+                        param_f.is_not_defined = true;
+                    } else if let Some(ref mut prop_f) = current_prop_filter {
+                        prop_f.is_not_defined = true;
                     }
                 } else if ns == NS_DAV && local == "sync-token" {
                     sync_token = Some(String::new());
@@ -428,6 +567,24 @@ pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
 
                 if ns_str == NS_DAV && local_str == "prop" && in_prop {
                     in_prop = false;
+                } else if (ns_str == NS_CARDDAV || ns_str == NS_CALDAV)
+                    && local_str == "param-filter"
+                {
+                    if let Some(pf) = current_param_filter.take() {
+                        if let Some(ref mut prop_f) = current_prop_filter {
+                            prop_f.param_filters.push(pf);
+                        }
+                    }
+                } else if (ns_str == NS_CARDDAV || ns_str == NS_CALDAV)
+                    && local_str == "prop-filter"
+                {
+                    if let Some(pf) = current_prop_filter.take() {
+                        if kind == Kind::AddressbookQuery {
+                            ab_filter.prop_filters.push(pf);
+                        } else {
+                            cal_filter.prop_filters.push(pf);
+                        }
+                    }
                 } else if let Some(ref tag) = capture_tag {
                     if tag == local_str {
                         let val = capture_buf.trim().to_owned();
@@ -447,7 +604,21 @@ pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
                                 limit = val.parse::<usize>().ok();
                             }
                             "text-match" => {
-                                ab_filter.text_match = Some(val);
+                                if let Some((match_type, negate_condition, collation)) =
+                                    pending_text_match.take()
+                                {
+                                    let tm = XmlTextMatch {
+                                        value: val,
+                                        match_type,
+                                        negate_condition,
+                                        collation,
+                                    };
+                                    if let Some(ref mut param_f) = current_param_filter {
+                                        param_f.text_match = Some(tm);
+                                    } else if let Some(ref mut prop_f) = current_prop_filter {
+                                        prop_f.text_matches.push(tm);
+                                    }
+                                }
                             }
                             _ => {}
                         }
@@ -468,6 +639,9 @@ pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
             filter: cal_filter,
         }),
         Kind::CalendarMultiget => Ok(ReportRequest::CalendarMultiget { props, hrefs }),
+        Kind::FreeBusyQuery => Ok(ReportRequest::FreeBusyQuery {
+            time_range: fb_time_range,
+        }),
         Kind::AddressbookQuery => Ok(ReportRequest::AddressbookQuery {
             props,
             filter: ab_filter,
@@ -559,7 +733,7 @@ pub fn parse_mkcalendar(xml: &[u8]) -> Result<MkcalendarRequest, XmlError> {
     Ok(req)
 }
 
-/// Parse an extended `MKCOL` request body (RFC 5689). Empty body is valid.
+/// Parse an extended WebDAV `MKCOL` request body (RFC 5689, used for CardDAV address books).
 pub fn parse_mkcol(xml: &[u8]) -> Result<MkcolRequest, XmlError> {
     if xml.iter().all(u8::is_ascii_whitespace) {
         return Ok(MkcolRequest::default());
@@ -697,7 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_calendar_query_with_time_range() {
+    fn parses_calendar_query_and_free_busy_query() {
         let xml = br#"<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
           <D:prop>
             <D:getetag/>
@@ -726,9 +900,58 @@ mod tests {
                         start: Some("20260101T000000Z".into()),
                         end: Some("20261231T235959Z".into()),
                     }),
+                    prop_filters: Vec::new(),
                 },
             }
         );
+
+        let fb_xml = br#"<C:free-busy-query xmlns:C="urn:ietf:params:xml:ns:caldav">
+          <C:time-range start="20260501T080000Z" end="20260501T180000Z"/>
+        </C:free-busy-query>"#;
+        let parsed_fb = parse_report(fb_xml).expect("free-busy-query should parse");
+        assert_eq!(
+            parsed_fb,
+            ReportRequest::FreeBusyQuery {
+                time_range: TimeRange {
+                    start: Some("20260501T080000Z".into()),
+                    end: Some("20260501T180000Z".into()),
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn parses_rich_addressbook_query() {
+        let xml = br#"<CARD:addressbook-query xmlns:D="DAV:" xmlns:CARD="urn:ietf:params:xml:ns:carddav">
+          <D:prop><D:getetag/><CARD:address-data/></D:prop>
+          <CARD:filter test="allof">
+            <CARD:prop-filter name="EMAIL">
+              <CARD:param-filter name="TYPE">
+                <CARD:text-match match-type="equals">WORK</CARD:text-match>
+              </CARD:param-filter>
+              <CARD:text-match match-type="ends-with" negate-condition="no">@mailox.local</CARD:text-match>
+            </CARD:prop-filter>
+            <CARD:prop-filter name="NICKNAME">
+              <CARD:is-not-defined/>
+            </CARD:prop-filter>
+          </CARD:filter>
+        </CARD:addressbook-query>"#;
+
+        let parsed = parse_report(xml).expect("addressbook-query");
+        match parsed {
+            ReportRequest::AddressbookQuery { filter, .. } => {
+                assert_eq!(filter.test, XmlFilterTest::AllOf);
+                assert_eq!(filter.prop_filters.len(), 2);
+                assert_eq!(filter.prop_filters[0].name, "EMAIL");
+                assert_eq!(filter.prop_filters[0].param_filters.len(), 1);
+                assert_eq!(
+                    filter.prop_filters[0].text_matches[0].match_type,
+                    XmlMatchType::EndsWith
+                );
+                assert!(filter.prop_filters[1].is_not_defined);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 
     #[test]

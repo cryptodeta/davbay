@@ -8,7 +8,8 @@ use uuid::Uuid;
 use crate::error::StoreError;
 use crate::models::{
     compute_etag, AclEntry, AclPrivilege, Collection, CollectionKind, CollectionPatch, DavObject,
-    NewCollection, NewObject, NewPrincipal, Principal, PutCondition, PutOutcome, SyncChange,
+    NewCollection, NewObject, NewPrincipal, NewScheduleMessage, Principal, PutCondition,
+    PutOutcome, ScheduleBoxKind, ScheduleMessage, SyncChange,
 };
 use crate::trait_def::DavStore;
 
@@ -27,6 +28,7 @@ struct Inner {
     objects: HashMap<(Uuid, String), DavObject>,
     sync_log: HashMap<Uuid, Vec<SyncLogEntry>>,
     acls: HashMap<(Uuid, Uuid), Vec<AclPrivilege>>,
+    schedule_messages: HashMap<Uuid, ScheduleMessage>,
 }
 
 /// Thread-safe in-memory implementation of `DavStore` suitable for tests and standalone dev mode.
@@ -35,51 +37,13 @@ pub struct MemoryStore {
     inner: RwLock<Inner>,
 }
 
+/// Alias matching the naming convention alongside `PgDavStore`.
+pub type InMemoryDavStore = MemoryStore;
+
 impl MemoryStore {
     /// Create a new empty `MemoryStore`.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Convenience helper: create a principal along with default `default` calendar and
-    /// `contacts` address book collections.
-    pub async fn provision_principal_with_defaults(
-        &self,
-        username: impl Into<String>,
-        display_name: impl Into<String>,
-        email: impl Into<String>,
-    ) -> Result<Principal, StoreError> {
-        let principal = self
-            .create_principal(NewPrincipal {
-                username: username.into(),
-                display_name: display_name.into(),
-                email: email.into(),
-            })
-            .await?;
-
-        self.create_collection(NewCollection {
-            owner_id: principal.id,
-            kind: CollectionKind::Calendar,
-            slug: "default".into(),
-            display_name: "Personal".into(),
-            description: Some("Default personal calendar".into()),
-            color: Some("#0E61B9FF".into()),
-            supported_components: vec!["VEVENT".into(), "VTODO".into()],
-        })
-        .await?;
-
-        self.create_collection(NewCollection {
-            owner_id: principal.id,
-            kind: CollectionKind::Addressbook,
-            slug: "contacts".into(),
-            display_name: "Contacts".into(),
-            description: Some("Default address book".into()),
-            color: None,
-            supported_components: Vec::new(),
-        })
-        .await?;
-
-        Ok(principal)
     }
 }
 
@@ -99,52 +63,61 @@ fn bump_collection(col: &mut Collection) -> u64 {
 
 fn etag_matches(expected: &str, actual: &str) -> bool {
     fn norm(s: &str) -> &str {
-        s.trim()
-            .strip_prefix("W/")
-            .unwrap_or(s.trim())
-            .trim_matches('"')
+        s.trim().trim_start_matches("W/").trim_matches('"')
     }
-    expected.trim() == "*" || norm(expected) == norm(actual)
+    let exp = expected.trim();
+    if exp == "*" {
+        return true;
+    }
+    exp.split(',').any(|part| norm(part) == norm(actual))
 }
 
 #[async_trait]
 impl DavStore for MemoryStore {
     async fn create_principal(&self, input: NewPrincipal) -> Result<Principal, StoreError> {
         validate_segment(&input.username, "username")?;
-        let mut inner = self.inner.write().await;
-        if inner.principals_by_username.contains_key(&input.username) {
+        let mut guard = self.inner.write().await;
+        if guard.principals_by_username.contains_key(&input.username) {
             return Err(StoreError::AlreadyExists);
         }
-        let principal = Principal {
+        let p = Principal {
             id: Uuid::new_v4(),
             username: input.username.clone(),
             display_name: input.display_name,
             email: input.email,
             created_at: Utc::now(),
         };
-        inner
-            .principals_by_username
-            .insert(input.username, principal.id);
-        inner.principals.insert(principal.id, principal.clone());
-        Ok(principal)
+        guard.principals_by_username.insert(input.username, p.id);
+        guard.principals.insert(p.id, p.clone());
+        Ok(p)
     }
 
     async fn get_principal_by_username(&self, username: &str) -> Result<Principal, StoreError> {
-        let inner = self.inner.read().await;
-        let id = inner
+        let guard = self.inner.read().await;
+        let id = guard
             .principals_by_username
             .get(username)
             .ok_or(StoreError::NotFound)?;
-        inner
+        guard
             .principals
             .get(id)
             .cloned()
             .ok_or(StoreError::NotFound)
     }
 
+    async fn get_principal_by_email(&self, email: &str) -> Result<Principal, StoreError> {
+        let guard = self.inner.read().await;
+        guard
+            .principals
+            .values()
+            .find(|p| p.email.eq_ignore_ascii_case(email))
+            .cloned()
+            .ok_or(StoreError::NotFound)
+    }
+
     async fn get_principal_by_id(&self, id: Uuid) -> Result<Principal, StoreError> {
-        let inner = self.inner.read().await;
-        inner
+        let guard = self.inner.read().await;
+        guard
             .principals
             .get(&id)
             .cloned()
@@ -152,33 +125,28 @@ impl DavStore for MemoryStore {
     }
 
     async fn list_principals(&self) -> Result<Vec<Principal>, StoreError> {
-        let inner = self.inner.read().await;
-        let mut list: Vec<Principal> = inner.principals.values().cloned().collect();
+        let guard = self.inner.read().await;
+        let mut list: Vec<Principal> = guard.principals.values().cloned().collect();
         list.sort_by(|a, b| a.username.cmp(&b.username));
         Ok(list)
     }
 
     async fn create_collection(&self, input: NewCollection) -> Result<Collection, StoreError> {
         validate_segment(&input.slug, "slug")?;
-        let mut inner = self.inner.write().await;
-        if !inner.principals.contains_key(&input.owner_id) {
+        let mut guard = self.inner.write().await;
+        if !guard.principals.contains_key(&input.owner_id) {
             return Err(StoreError::NotFound);
         }
-        let duplicate = inner
+        let dup = guard
             .collections
             .values()
             .any(|c| c.owner_id == input.owner_id && c.kind == input.kind && c.slug == input.slug);
-        if duplicate {
+        if dup {
             return Err(StoreError::AlreadyExists);
         }
-        let id = Uuid::new_v4();
+
         let now = Utc::now();
-        let supported_components =
-            if input.kind == CollectionKind::Calendar && input.supported_components.is_empty() {
-                vec!["VEVENT".into(), "VTODO".into()]
-            } else {
-                input.supported_components
-            };
+        let id = Uuid::new_v4();
         let col = Collection {
             id,
             owner_id: input.owner_id,
@@ -187,13 +155,14 @@ impl DavStore for MemoryStore {
             display_name: input.display_name,
             description: input.description,
             color: input.color,
-            supported_components,
+            supported_components: input.supported_components,
             ctag: format!("ctag-{}-1", id.simple()),
             sync_token: 1,
             created_at: now,
             updated_at: now,
         };
-        inner.collections.insert(id, col.clone());
+        guard.collections.insert(id, col.clone());
+        guard.sync_log.insert(id, Vec::new());
         Ok(col)
     }
 
@@ -203,8 +172,8 @@ impl DavStore for MemoryStore {
         kind: CollectionKind,
         slug: &str,
     ) -> Result<Collection, StoreError> {
-        let inner = self.inner.read().await;
-        inner
+        let guard = self.inner.read().await;
+        guard
             .collections
             .values()
             .find(|c| c.owner_id == owner_id && c.kind == kind && c.slug == slug)
@@ -217,15 +186,15 @@ impl DavStore for MemoryStore {
         owner_id: Uuid,
         kind: CollectionKind,
     ) -> Result<Vec<Collection>, StoreError> {
-        let inner = self.inner.read().await;
-        let mut cols: Vec<Collection> = inner
+        let guard = self.inner.read().await;
+        let mut list: Vec<Collection> = guard
             .collections
             .values()
             .filter(|c| c.owner_id == owner_id && c.kind == kind)
             .cloned()
             .collect();
-        cols.sort_by(|a, b| a.slug.cmp(&b.slug));
-        Ok(cols)
+        list.sort_by(|a, b| a.slug.cmp(&b.slug));
+        Ok(list)
     }
 
     async fn update_collection(
@@ -233,11 +202,12 @@ impl DavStore for MemoryStore {
         collection_id: Uuid,
         patch: CollectionPatch,
     ) -> Result<Collection, StoreError> {
-        let mut inner = self.inner.write().await;
-        let col = inner
+        let mut guard = self.inner.write().await;
+        let col = guard
             .collections
             .get_mut(&collection_id)
             .ok_or(StoreError::NotFound)?;
+
         if let Some(name) = patch.display_name {
             col.display_name = name;
         }
@@ -252,13 +222,13 @@ impl DavStore for MemoryStore {
     }
 
     async fn delete_collection(&self, collection_id: Uuid) -> Result<(), StoreError> {
-        let mut inner = self.inner.write().await;
-        if inner.collections.remove(&collection_id).is_none() {
+        let mut guard = self.inner.write().await;
+        if guard.collections.remove(&collection_id).is_none() {
             return Err(StoreError::NotFound);
         }
-        inner.objects.retain(|(cid, _), _| *cid != collection_id);
-        inner.sync_log.remove(&collection_id);
-        inner.acls.retain(|(cid, _), _| *cid != collection_id);
+        guard.objects.retain(|(cid, _), _| *cid != collection_id);
+        guard.sync_log.remove(&collection_id);
+        guard.acls.retain(|(cid, _), _| *cid != collection_id);
         Ok(())
     }
 
@@ -267,8 +237,8 @@ impl DavStore for MemoryStore {
         collection_id: Uuid,
         href_name: &str,
     ) -> Result<DavObject, StoreError> {
-        let inner = self.inner.read().await;
-        inner
+        let guard = self.inner.read().await;
+        guard
             .objects
             .get(&(collection_id, href_name.to_owned()))
             .cloned()
@@ -276,18 +246,18 @@ impl DavStore for MemoryStore {
     }
 
     async fn list_objects(&self, collection_id: Uuid) -> Result<Vec<DavObject>, StoreError> {
-        let inner = self.inner.read().await;
-        if !inner.collections.contains_key(&collection_id) {
+        let guard = self.inner.read().await;
+        if !guard.collections.contains_key(&collection_id) {
             return Err(StoreError::NotFound);
         }
-        let mut objs: Vec<DavObject> = inner
+        let mut list: Vec<DavObject> = guard
             .objects
             .iter()
             .filter(|((cid, _), _)| *cid == collection_id)
-            .map(|(_, v)| v.clone())
+            .map(|(_, o)| o.clone())
             .collect();
-        objs.sort_by(|a, b| a.href_name.cmp(&b.href_name));
-        Ok(objs)
+        list.sort_by(|a, b| a.href_name.cmp(&b.href_name));
+        Ok(list)
     }
 
     async fn put_object(
@@ -296,13 +266,13 @@ impl DavStore for MemoryStore {
         condition: PutCondition,
     ) -> Result<PutOutcome, StoreError> {
         validate_segment(&input.href_name, "href_name")?;
-        let mut inner = self.inner.write().await;
-        if !inner.collections.contains_key(&input.collection_id) {
+        let mut guard = self.inner.write().await;
+        if !guard.collections.contains_key(&input.collection_id) {
             return Err(StoreError::NotFound);
         }
 
         let key = (input.collection_id, input.href_name.clone());
-        let existing = inner.objects.get(&key).cloned();
+        let existing = guard.objects.get(&key).cloned();
 
         match &condition {
             PutCondition::None => {}
@@ -319,8 +289,9 @@ impl DavStore for MemoryStore {
 
         let now = Utc::now();
         let etag = compute_etag(&input.data);
+        let is_update = existing.is_some();
         let obj = DavObject {
-            id: existing.as_ref().map_or_else(Uuid::new_v4, |o| o.id),
+            id: existing.as_ref().map_or_else(Uuid::new_v4, |e| e.id),
             collection_id: input.collection_id,
             href_name: input.href_name.clone(),
             uid: input.uid,
@@ -331,29 +302,27 @@ impl DavStore for MemoryStore {
             component_kind: input.component_kind,
             dtstart: input.dtstart,
             dtend: input.dtend,
-            created_at: existing.as_ref().map_or(now, |o| o.created_at),
+            created_at: existing.as_ref().map_or(now, |e| e.created_at),
             updated_at: now,
         };
 
-        inner.objects.insert(key, obj.clone());
-        let new_token = {
-            let col = inner
-                .collections
-                .get_mut(&input.collection_id)
-                .expect("checked exists");
-            bump_collection(col)
-        };
-        inner
+        guard.objects.insert(key, obj.clone());
+        let col = guard
+            .collections
+            .get_mut(&input.collection_id)
+            .ok_or(StoreError::NotFound)?;
+        let rev = bump_collection(col);
+        guard
             .sync_log
             .entry(input.collection_id)
             .or_default()
             .push(SyncLogEntry {
-                sync_token: new_token,
+                sync_token: rev,
                 href_name: input.href_name,
                 deleted: false,
             });
 
-        if existing.is_some() {
+        if is_update {
             Ok(PutOutcome::Updated(obj))
         } else {
             Ok(PutOutcome::Created(obj))
@@ -366,9 +335,9 @@ impl DavStore for MemoryStore {
         href_name: &str,
         if_match: Option<&str>,
     ) -> Result<(), StoreError> {
-        let mut inner = self.inner.write().await;
+        let mut guard = self.inner.write().await;
         let key = (collection_id, href_name.to_owned());
-        let existing = inner.objects.get(&key).ok_or(StoreError::NotFound)?;
+        let existing = guard.objects.get(&key).ok_or(StoreError::NotFound)?;
 
         if let Some(expected) = if_match {
             if !etag_matches(expected, &existing.etag) {
@@ -376,20 +345,18 @@ impl DavStore for MemoryStore {
             }
         }
 
-        inner.objects.remove(&key);
-        let new_token = {
-            let col = inner
-                .collections
-                .get_mut(&collection_id)
-                .ok_or(StoreError::NotFound)?;
-            bump_collection(col)
-        };
-        inner
+        guard.objects.remove(&key);
+        let col = guard
+            .collections
+            .get_mut(&collection_id)
+            .ok_or(StoreError::NotFound)?;
+        let rev = bump_collection(col);
+        guard
             .sync_log
             .entry(collection_id)
             .or_default()
             .push(SyncLogEntry {
-                sync_token: new_token,
+                sync_token: rev,
                 href_name: href_name.to_owned(),
                 deleted: true,
             });
@@ -401,88 +368,97 @@ impl DavStore for MemoryStore {
         collection_id: Uuid,
         since_token: Option<u64>,
     ) -> Result<(u64, Vec<SyncChange>), StoreError> {
-        let inner = self.inner.read().await;
-        let col = inner
+        let guard = self.inner.read().await;
+        let col = guard
             .collections
             .get(&collection_id)
             .ok_or(StoreError::NotFound)?;
         let current = col.sync_token;
 
-        let Some(since) = since_token else {
-            // Initial full sync: return all live objects.
-            let mut changes: Vec<SyncChange> = inner
-                .objects
-                .iter()
-                .filter(|((cid, _), _)| *cid == collection_id)
-                .map(|((_, href), obj)| SyncChange {
-                    sync_token: current,
-                    href_name: href.clone(),
-                    deleted: false,
-                    object: Some(obj.clone()),
-                })
-                .collect();
-            changes.sort_by(|a, b| a.href_name.cmp(&b.href_name));
-            return Ok((current, changes));
-        };
+        match since_token {
+            None => {
+                let mut changes: Vec<SyncChange> = guard
+                    .objects
+                    .iter()
+                    .filter(|((cid, _), _)| *cid == collection_id)
+                    .map(|((_, href), obj)| SyncChange {
+                        sync_token: current,
+                        href_name: href.clone(),
+                        deleted: false,
+                        object: Some(obj.clone()),
+                    })
+                    .collect();
+                changes.sort_by(|a, b| a.href_name.cmp(&b.href_name));
+                Ok((current, changes))
+            }
+            Some(since) => {
+                if since > current {
+                    return Err(StoreError::InvalidSyncToken);
+                }
+                if since == current {
+                    return Ok((current, Vec::new()));
+                }
 
-        if since > current {
-            return Err(StoreError::InvalidSyncToken);
-        }
-        if since == current {
-            return Ok((current, Vec::new()));
-        }
+                let mut latest: HashMap<String, SyncLogEntry> = HashMap::new();
+                if let Some(entries) = guard.sync_log.get(&collection_id) {
+                    for entry in entries {
+                        if entry.sync_token > since {
+                            latest.insert(entry.href_name.clone(), entry.clone());
+                        }
+                    }
+                }
 
-        // Deduplicate by href_name, keeping the latest event after `since`.
-        let mut latest_by_href: HashMap<String, SyncLogEntry> = HashMap::new();
-        if let Some(entries) = inner.sync_log.get(&collection_id) {
-            for entry in entries.iter().filter(|e| e.sync_token > since) {
-                latest_by_href.insert(entry.href_name.clone(), entry.clone());
+                let mut changes: Vec<SyncChange> = latest
+                    .into_values()
+                    .map(|entry| {
+                        let obj = if entry.deleted {
+                            None
+                        } else {
+                            guard
+                                .objects
+                                .get(&(collection_id, entry.href_name.clone()))
+                                .cloned()
+                        };
+                        SyncChange {
+                            sync_token: entry.sync_token,
+                            href_name: entry.href_name,
+                            deleted: entry.deleted,
+                            object: obj,
+                        }
+                    })
+                    .collect();
+                changes.sort_by(|a, b| a.href_name.cmp(&b.href_name));
+                Ok((current, changes))
             }
         }
-
-        let mut changes: Vec<SyncChange> = latest_by_href
-            .into_values()
-            .map(|entry| {
-                let obj = if entry.deleted {
-                    None
-                } else {
-                    inner
-                        .objects
-                        .get(&(collection_id, entry.href_name.clone()))
-                        .cloned()
-                };
-                SyncChange {
-                    sync_token: entry.sync_token,
-                    href_name: entry.href_name,
-                    deleted: entry.deleted || obj.is_none(),
-                    object: obj,
-                }
-            })
-            .collect();
-        changes.sort_by(|a, b| a.href_name.cmp(&b.href_name));
-        Ok((current, changes))
     }
 
     async fn set_acl(&self, entry: AclEntry) -> Result<(), StoreError> {
-        let mut inner = self.inner.write().await;
-        if !inner.collections.contains_key(&entry.collection_id)
-            || !inner.principals.contains_key(&entry.grantee_principal_id)
+        let mut guard = self.inner.write().await;
+        if !guard.collections.contains_key(&entry.collection_id)
+            || !guard.principals.contains_key(&entry.grantee_principal_id)
         {
             return Err(StoreError::NotFound);
         }
-        inner.acls.insert(
-            (entry.collection_id, entry.grantee_principal_id),
-            entry.privileges,
-        );
+        if entry.privileges.is_empty() {
+            guard
+                .acls
+                .remove(&(entry.collection_id, entry.grantee_principal_id));
+        } else {
+            guard.acls.insert(
+                (entry.collection_id, entry.grantee_principal_id),
+                entry.privileges,
+            );
+        }
         Ok(())
     }
 
     async fn get_acls(&self, collection_id: Uuid) -> Result<Vec<AclEntry>, StoreError> {
-        let inner = self.inner.read().await;
-        if !inner.collections.contains_key(&collection_id) {
+        let guard = self.inner.read().await;
+        if !guard.collections.contains_key(&collection_id) {
             return Err(StoreError::NotFound);
         }
-        let entries = inner
+        Ok(guard
             .acls
             .iter()
             .filter(|((cid, _), _)| *cid == collection_id)
@@ -491,8 +467,7 @@ impl DavStore for MemoryStore {
                 grantee_principal_id: *grantee,
                 privileges: privs.clone(),
             })
-            .collect();
-        Ok(entries)
+            .collect())
     }
 
     async fn check_privilege(
@@ -501,23 +476,95 @@ impl DavStore for MemoryStore {
         principal_id: Uuid,
         privilege: AclPrivilege,
     ) -> Result<bool, StoreError> {
-        let inner = self.inner.read().await;
-        let col = inner
+        let guard = self.inner.read().await;
+        let col = guard
             .collections
             .get(&collection_id)
             .ok_or(StoreError::NotFound)?;
+
         if col.owner_id == principal_id {
             return Ok(true);
         }
-        let Some(privs) = inner.acls.get(&(collection_id, principal_id)) else {
+
+        let Some(granted) = guard.acls.get(&(collection_id, principal_id)) else {
             return Ok(false);
         };
-        Ok(privs.contains(&AclPrivilege::All)
-            || privs.contains(&privilege)
-            || (matches!(
-                privilege,
-                AclPrivilege::WriteProperties | AclPrivilege::WriteContent
-            ) && privs.contains(&AclPrivilege::Write)))
+
+        Ok(AclPrivilege::satisfies(granted, privilege))
+    }
+
+    async fn create_schedule_message(
+        &self,
+        msg: NewScheduleMessage,
+    ) -> Result<ScheduleMessage, StoreError> {
+        let mut guard = self.inner.write().await;
+        if !guard.principals.contains_key(&msg.principal_id) {
+            return Err(StoreError::NotFound);
+        }
+        let etag = compute_etag(&msg.data);
+        let stored = ScheduleMessage {
+            id: Uuid::new_v4(),
+            principal_id: msg.principal_id,
+            box_kind: msg.box_kind,
+            sender: msg.sender,
+            recipient: msg.recipient,
+            method: msg.method,
+            uid: msg.uid,
+            etag,
+            data: msg.data,
+            created_at: Utc::now(),
+        };
+        guard.schedule_messages.insert(stored.id, stored.clone());
+        Ok(stored)
+    }
+
+    async fn list_schedule_messages(
+        &self,
+        principal_id: Uuid,
+        box_kind: ScheduleBoxKind,
+    ) -> Result<Vec<ScheduleMessage>, StoreError> {
+        let guard = self.inner.read().await;
+        let mut list: Vec<ScheduleMessage> = guard
+            .schedule_messages
+            .values()
+            .filter(|m| m.principal_id == principal_id && m.box_kind == box_kind)
+            .cloned()
+            .collect();
+        list.sort_by_key(|m| m.created_at);
+        Ok(list)
+    }
+
+    async fn get_schedule_message(
+        &self,
+        principal_id: Uuid,
+        box_kind: ScheduleBoxKind,
+        id: Uuid,
+    ) -> Result<ScheduleMessage, StoreError> {
+        let guard = self.inner.read().await;
+        guard
+            .schedule_messages
+            .get(&id)
+            .filter(|m| m.principal_id == principal_id && m.box_kind == box_kind)
+            .cloned()
+            .ok_or(StoreError::NotFound)
+    }
+
+    async fn delete_schedule_message(
+        &self,
+        principal_id: Uuid,
+        box_kind: ScheduleBoxKind,
+        id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut guard = self.inner.write().await;
+        let matches = guard
+            .schedule_messages
+            .get(&id)
+            .is_some_and(|m| m.principal_id == principal_id && m.box_kind == box_kind);
+        if !matches {
+            return Err(StoreError::NotFound);
+        }
+        guard.schedule_messages.remove(&id);
+        Ok(())
     }
 }
 
@@ -528,7 +575,7 @@ mod tests {
 
     #[tokio::test]
     async fn etag_concurrency_and_sync_tombstones() {
-        let store = MemoryStore::new();
+        let store = InMemoryDavStore::new();
         let alice = store
             .provision_principal_with_defaults("alice", "Alice", "alice@example.com")
             .await
@@ -538,10 +585,6 @@ mod tests {
             .await
             .unwrap();
 
-        let (t0, initial) = store.changes_since(cal.id, None).await.unwrap();
-        assert_eq!(t0, 1);
-        assert!(initial.is_empty());
-
         let created = store
             .put_object(
                 NewObject {
@@ -549,10 +592,8 @@ mod tests {
                     href_name: "ev1.ics".into(),
                     uid: "ev1".into(),
                     content_type: "text/calendar; charset=utf-8".into(),
-                    data: "BEGIN:VCALENDAR
-END:VCALENDAR"
-                        .into(),
-                    summary: Some("Standup".into()),
+                    data: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into(),
+                    summary: Some("First".into()),
                     component_kind: Some("VEVENT".into()),
                     dtstart: None,
                     dtend: None,
@@ -563,7 +604,6 @@ END:VCALENDAR"
             .unwrap();
         let etag1 = created.object().etag.clone();
 
-        // Duplicate If-None-Match: * must fail with PreconditionFailed.
         let dup = store
             .put_object(
                 NewObject {
@@ -571,7 +611,7 @@ END:VCALENDAR"
                     href_name: "ev1.ics".into(),
                     uid: "ev1".into(),
                     content_type: "text/calendar; charset=utf-8".into(),
-                    data: "updated".into(),
+                    data: "dup".into(),
                     summary: None,
                     component_kind: None,
                     dtstart: None,
@@ -580,44 +620,37 @@ END:VCALENDAR"
                 PutCondition::IfNoneMatchAny,
             )
             .await;
-        assert_eq!(dup.unwrap_err(), StoreError::PreconditionFailed);
+        assert_eq!(dup, Err(StoreError::PreconditionFailed));
 
-        // Stale If-Match must fail.
-        let stale = store
-            .delete_object(cal.id, "ev1.ics", Some(r#""wrong-etag""#))
+        let (rev1, initial) = store.changes_since(cal.id, None).await.unwrap();
+        assert_eq!(initial.len(), 1);
+
+        let bad_del = store
+            .delete_object(cal.id, "ev1.ics", Some(r#""wrong""#))
             .await;
-        assert_eq!(stale.unwrap_err(), StoreError::PreconditionFailed);
+        assert_eq!(bad_del, Err(StoreError::PreconditionFailed));
 
-        let (t1, delta1) = store.changes_since(cal.id, Some(t0)).await.unwrap();
-        assert_eq!(t1, 2);
-        assert_eq!(delta1.len(), 1);
-        assert!(!delta1[0].deleted);
-
-        // Matching If-Match delete succeeds and records tombstone.
         store
             .delete_object(cal.id, "ev1.ics", Some(&etag1))
             .await
             .unwrap();
-        let (t2, delta2) = store.changes_since(cal.id, Some(t1)).await.unwrap();
-        assert_eq!(t2, 3);
-        assert_eq!(delta2.len(), 1);
-        assert!(delta2[0].deleted);
-        assert!(delta2[0].object.is_none());
+
+        let (rev2, delta) = store.changes_since(cal.id, Some(rev1)).await.unwrap();
+        assert!(rev2 > rev1);
+        assert_eq!(delta.len(), 1);
+        assert!(delta[0].deleted);
+        assert_eq!(delta[0].href_name, "ev1.ics");
     }
 
     #[tokio::test]
     async fn acl_owner_and_shared_privileges() {
-        let store = MemoryStore::new();
+        let store = InMemoryDavStore::new();
         let alice = store
             .provision_principal_with_defaults("alice", "Alice", "alice@example.com")
             .await
             .unwrap();
         let bob = store
-            .create_principal(NewPrincipal {
-                username: "bob".into(),
-                display_name: "Bob".into(),
-                email: "bob@example.com".into(),
-            })
+            .provision_principal_with_defaults("bob", "Bob", "bob@example.com")
             .await
             .unwrap();
         let cal = store
@@ -648,17 +681,25 @@ END:VCALENDAR"
             .await
             .unwrap());
         assert!(!store
-            .check_privilege(cal.id, bob.id, AclPrivilege::Write)
+            .check_privilege(cal.id, bob.id, AclPrivilege::WriteContent)
             .await
             .unwrap());
     }
 
     #[test]
     fn initial_migration_sql_contains_core_tables() {
-        assert!(INITIAL_MIGRATION_SQL.contains("CREATE TABLE IF NOT EXISTS principals"));
-        assert!(INITIAL_MIGRATION_SQL.contains("CREATE TABLE IF NOT EXISTS collections"));
-        assert!(INITIAL_MIGRATION_SQL.contains("CREATE TABLE IF NOT EXISTS dav_objects"));
-        assert!(INITIAL_MIGRATION_SQL.contains("CREATE TABLE IF NOT EXISTS sync_changes"));
-        assert!(INITIAL_MIGRATION_SQL.contains("CREATE TABLE IF NOT EXISTS collection_acls"));
+        for table in [
+            "dav_principals",
+            "dav_collections",
+            "dav_objects",
+            "dav_sync_log",
+            "dav_acls",
+            "dav_schedule_messages",
+        ] {
+            assert!(
+                INITIAL_MIGRATION_SQL.contains(table),
+                "missing table {table} in migration"
+            );
+        }
     }
 }

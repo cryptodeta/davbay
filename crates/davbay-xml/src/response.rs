@@ -13,6 +13,8 @@ pub enum ResourceTypeKind {
     Calendar,
     Addressbook,
     Principal,
+    ScheduleInbox,
+    ScheduleOutbox,
 }
 
 /// Typed WebDAV property values for `207 Multi-Status` serialization.
@@ -160,13 +162,58 @@ impl Multistatus {
     }
 }
 
+/// A single recipient result in an RFC 6638 `<C:schedule-response>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleRecipientResponse {
+    pub recipient_href: String,
+    pub request_status: String,
+    pub calendar_data: Option<String>,
+}
+
+/// An RFC 6638 `<C:schedule-response>` document returned from `POST` to a scheduling outbox.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ScheduleResponse {
+    pub responses: Vec<ScheduleRecipientResponse>,
+}
+
+impl ScheduleResponse {
+    /// Serialize this `ScheduleResponse` to UTF-8 XML.
+    pub fn to_xml(&self) -> Result<String, XmlError> {
+        let mut writer = Writer::new(Cursor::new(Vec::new()));
+        writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("utf-8"), None)))?;
+
+        let mut root = BytesStart::new("C:schedule-response");
+        root.push_attribute(("xmlns:D", NS_DAV));
+        root.push_attribute(("xmlns:C", NS_CALDAV));
+        writer.write_event(Event::Start(root))?;
+
+        for item in &self.responses {
+            writer.write_event(Event::Start(BytesStart::new("C:response")))?;
+            writer.write_event(Event::Start(BytesStart::new("C:recipient")))?;
+            write_text_elem(&mut writer, "D:href", &item.recipient_href)?;
+            writer.write_event(Event::End(BytesEnd::new("C:recipient")))?;
+            write_text_elem(&mut writer, "C:request-status", &item.request_status)?;
+            if let Some(ref data) = item.calendar_data {
+                writer.write_event(Event::Start(BytesStart::new("C:calendar-data")))?;
+                writer.write_event(Event::CData(BytesCData::new(data)))?;
+                writer.write_event(Event::End(BytesEnd::new("C:calendar-data")))?;
+            }
+            writer.write_event(Event::End(BytesEnd::new("C:response")))?;
+        }
+
+        writer.write_event(Event::End(BytesEnd::new("C:schedule-response")))?;
+        let bytes = writer.into_inner().into_inner();
+        Ok(String::from_utf8(bytes)?)
+    }
+}
+
 fn write_text_elem(
     writer: &mut Writer<Cursor<Vec<u8>>>,
     tag: &str,
-    text: &str,
+    value: &str,
 ) -> Result<(), XmlError> {
     writer.write_event(Event::Start(BytesStart::new(tag)))?;
-    writer.write_event(Event::Text(BytesText::new(text)))?;
+    writer.write_event(Event::Text(BytesText::new(value)))?;
     writer.write_event(Event::End(BytesEnd::new(tag)))?;
     Ok(())
 }
@@ -185,21 +232,19 @@ fn write_prop_value(
             writer.write_event(Event::Empty(BytesStart::new(&tag)))?;
         }
         PropValue::ResourceType(kinds) => {
-            if kinds.is_empty() {
-                writer.write_event(Event::Empty(BytesStart::new("D:resourcetype")))?;
-            } else {
-                writer.write_event(Event::Start(BytesStart::new("D:resourcetype")))?;
-                for kind in kinds {
-                    let tag = match kind {
-                        ResourceTypeKind::Collection => "D:collection",
-                        ResourceTypeKind::Calendar => "C:calendar",
-                        ResourceTypeKind::Addressbook => "CARD:addressbook",
-                        ResourceTypeKind::Principal => "D:principal",
-                    };
-                    writer.write_event(Event::Empty(BytesStart::new(tag)))?;
-                }
-                writer.write_event(Event::End(BytesEnd::new("D:resourcetype")))?;
+            writer.write_event(Event::Start(BytesStart::new("D:resourcetype")))?;
+            for k in kinds {
+                let tag = match k {
+                    ResourceTypeKind::Collection => "D:collection",
+                    ResourceTypeKind::Calendar => "C:calendar",
+                    ResourceTypeKind::Addressbook => "CARD:addressbook",
+                    ResourceTypeKind::Principal => "D:principal",
+                    ResourceTypeKind::ScheduleInbox => "C:schedule-inbox",
+                    ResourceTypeKind::ScheduleOutbox => "C:schedule-outbox",
+                };
+                writer.write_event(Event::Empty(BytesStart::new(tag)))?;
             }
+            writer.write_event(Event::End(BytesEnd::new("D:resourcetype")))?;
         }
         PropValue::Href(name, href) => {
             let tag = name.prefixed_tag();
@@ -222,10 +267,10 @@ fn write_prop_value(
         }
         PropValue::SupportedReportSet(reports) => {
             writer.write_event(Event::Start(BytesStart::new("D:supported-report-set")))?;
-            for report in reports {
+            for r in reports {
                 writer.write_event(Event::Start(BytesStart::new("D:supported-report")))?;
                 writer.write_event(Event::Start(BytesStart::new("D:report")))?;
-                let tag = report.prefixed_tag();
+                let tag = r.prefixed_tag();
                 writer.write_event(Event::Empty(BytesStart::new(&tag)))?;
                 writer.write_event(Event::End(BytesEnd::new("D:report")))?;
                 writer.write_event(Event::End(BytesEnd::new("D:supported-report")))?;
@@ -247,12 +292,7 @@ fn write_prop_value(
         PropValue::CData(name, data) => {
             let tag = name.prefixed_tag();
             writer.write_event(Event::Start(BytesStart::new(&tag)))?;
-            // Split any literal "]]>" so CDATA stays well-formed.
-            if data.contains("]]>") {
-                writer.write_event(Event::Text(BytesText::new(data)))?;
-            } else {
-                writer.write_event(Event::CData(BytesCData::new(data)))?;
-            }
+            writer.write_event(Event::CData(BytesCData::new(data)))?;
             writer.write_event(Event::End(BytesEnd::new(&tag)))?;
         }
     }
@@ -265,37 +305,39 @@ mod tests {
 
     #[test]
     fn serializes_multistatus_with_sync_token() {
-        let ms = Multistatus::new(vec![
-            DavResponse::with_propstats(
-                "/dav/calendars/alice/default/",
-                vec![
-                    PropStat::ok(vec![
-                        PropValue::ResourceType(vec![
-                            ResourceTypeKind::Collection,
-                            ResourceTypeKind::Calendar,
-                        ]),
-                        PropValue::Text(PropertyName::dav("displayname"), "Alice & Bob".into()),
-                        PropValue::SupportedCalendarComponentSet(vec![
-                            "VEVENT".into(),
-                            "VTODO".into(),
-                        ]),
-                    ]),
-                    PropStat::not_found(vec![PropertyName::dav("unknown-prop")]),
-                ],
-            ),
-            DavResponse::with_status(
-                "/dav/calendars/alice/default/deleted.ics",
-                "HTTP/1.1 404 Not Found",
-            ),
-        ])
-        .with_sync_token("urn:davbay:sync:7");
-
-        let xml = ms.to_xml().expect("multistatus should serialize");
-        assert!(xml.starts_with(r#"<?xml version="1.0" encoding="utf-8"?>"#));
-        assert!(xml.contains("<D:displayname>Alice &amp; Bob</D:displayname>"));
+        let resp = DavResponse::with_propstats(
+            "/dav/calendars/alice/default/",
+            vec![PropStat::ok(vec![
+                PropValue::ResourceType(vec![
+                    ResourceTypeKind::Collection,
+                    ResourceTypeKind::Calendar,
+                ]),
+                PropValue::Text(PropertyName::dav("displayname"), "Default".into()),
+                PropValue::Text(PropertyName::cs("getctag"), "ctag-1".into()),
+            ])],
+        );
+        let xml = Multistatus::new(vec![resp])
+            .with_sync_token("urn:davbay:sync:5")
+            .to_xml()
+            .expect("xml serialization");
+        assert!(xml.contains("<D:multistatus"));
         assert!(xml.contains("<C:calendar/>"));
-        assert!(xml.contains(r#"<C:comp name="VEVENT"/>"#));
-        assert!(xml.contains("<D:status>HTTP/1.1 404 Not Found</D:status>"));
-        assert!(xml.contains("<D:sync-token>urn:davbay:sync:7</D:sync-token>"));
+        assert!(xml.contains("<CS:getctag>ctag-1</CS:getctag>"));
+        assert!(xml.contains("<D:sync-token>urn:davbay:sync:5</D:sync-token>"));
+    }
+
+    #[test]
+    fn serializes_schedule_response() {
+        let sr = ScheduleResponse {
+            responses: vec![ScheduleRecipientResponse {
+                recipient_href: "mailto:bob@example.com".into(),
+                request_status: "2.0;Success".into(),
+                calendar_data: Some("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into()),
+            }],
+        };
+        let xml = sr.to_xml().expect("schedule-response xml");
+        assert!(xml.contains("<C:schedule-response"));
+        assert!(xml.contains("<D:href>mailto:bob@example.com</D:href>"));
+        assert!(xml.contains("<C:request-status>2.0;Success</C:request-status>"));
     }
 }

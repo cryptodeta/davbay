@@ -1,57 +1,27 @@
 # davbay Architecture
 
-`davbay` is structured as a modular Cargo workspace so each protocol layer can be tested in isolation and embedded directly into **Mailox** without spawning extra processes or containers.
+`davbay` is structured as a 7-crate Rust Cargo workspace with `#![forbid(unsafe_code)]` and zero panicking calls (`unwrap`/`expect`/`panic!`) in non-test code.
 
-## 1. Crate Dependency Graph
+## Layering
 
-```text
-            ┌──────────────┐
-            │  davbay-cli  │  (standalone daemon & CLI)
-            └──────┬───────┘
-                   │
-            ┌──────▼────────┐
-            │ davbay-server │  (Axum HTTP/WebDAV router, auth, handlers)
-            └──┬────┬────┬──┘
-               │    │    │
-   ┌───────────▼┐ ┌─▼────▼────────┐ ┌───────────────┐
-   │ davbay-xml │ │ davbay-formats│ │  davbay-store │
-   └────────────┘ └───────────────┘ └───────────────┘
-   RFC 4918/4791/   RFC 5545 iCal     DavStore trait,
-   6352/6578 XML    & RFC 6350 vCard  PostgreSQL SQL,
-                                      MemoryStore
-```
+1. **Format & Recurrence Layer (`davbay-ical`, `davbay-vcard`, `davbay-formats`)**
+   - `davbay-ical`: RFC 5545 line folding/unfolding (75 octets), full nested component AST (`VCALENDAR`, `VEVENT`, `VTODO`, `VJOURNAL`, `VFREEBUSY`, `VALARM`, `VTIMEZONE`), `chrono-tz` timezone-aware RRULE expansion (with bounded iteration & occurrence caps against DoS), `EXDATE`/`RDATE`/`RECURRENCE-ID` overrides, time-range intersection, and `VFREEBUSY` interval merging.
+   - `davbay-vcard`: vCard 3.0 & 4.0 parser/serializer preserving Apple/Thunderbird `item1.` property groups, plus full RFC 6352 `CardFilter` evaluation.
+   - `davbay-formats`: Facade re-exporting `davbay-ical` and `davbay-vcard`.
 
-## 2. WebDAV / CalDAV / CardDAV Request Lifecycle
+2. **XML Protocol Layer (`davbay-xml`)**
+   - Streaming `quick-xml` namespace-aware parser for `PROPFIND`, `PROPPATCH`, `MKCALENDAR`, extended `MKCOL`, and `REPORT` (`calendar-query`, `calendar-multiget`, `free-busy-query`, `addressbook-query`, `addressbook-multiget`, `sync-collection`).
+   - Serializers for `207 Multi-Status` (with `DAV:`, CalDAV, CardDAV, CalendarServer `CS:getctag`, and Apple `A:calendar-color` namespaces) and RFC 6638 `<C:schedule-response>`.
 
-1. **Discovery (RFC 6764)**:
-   - Clients probe `/.well-known/caldav` or `/.well-known/carddav`.
-   - `davbay-server` responds with `301 Moved Permanently` -> `Location: /dav/`.
-2. **Authentication**:
-   - Every non-`OPTIONS` WebDAV request parses the `Authorization` header (HTTP Basic or Bearer) and delegates to the pluggable `Authenticator` trait.
-   - Missing or invalid credentials return `401 Unauthorized` with `WWW-Authenticate: Basic realm="..."`.
-3. **Principal & Home Set Discovery**:
-   - `PROPFIND /dav/` returns `<D:current-user-principal><D:href>/dav/principals/{user}/</D:href></D:current-user-principal>`.
-   - `PROPFIND /dav/principals/{user}/` returns `<C:calendar-home-set>` and `<CARD:addressbook-home-set>`.
-   - `PROPFIND /dav/calendars/{user}/` (`Depth: 1`) lists the user's calendars with `CS:getctag`, `D:sync-token`, `A:calendar-color`, and `C:supported-calendar-component-set`.
-4. **Object Mutation & Validation**:
-   - `PUT /dav/calendars/{user}/{slug}/{file}.ics` validates the payload through `davbay_formats::ICalendar::parse`, extracts `UID`, `SUMMARY`, component kind, `DTSTART`, and `DTEND`, and atomically evaluates `If-None-Match: *` or `If-Match: "<etag>"`.
-   - `PUT /dav/addressbooks/{user}/{slug}/{file}.vcf` validates via `davbay_formats::VCard::parse` (vCard 3.0 or 4.0) and enforces the same ETag concurrency rules.
-5. **Querying & Incremental Sync**:
-   - `REPORT calendar-query` filters events/todos by component type and RFC 4791 §9.9 time-range overlap.
-   - `REPORT calendar-multiget` / `addressbook-multiget` fetches batches of requested `href`s in a single `207 Multi-Status` response.
-   - `REPORT sync-collection` (RFC 6578) returns only objects changed since the client's `sync-token`, plus `404 Not Found` tombstones for deleted items, followed by the new `<D:sync-token>`.
+3. **Storage Layer (`davbay-store`)**
+   - `DavStore` async trait with two implementations:
+     - `PgDavStore`: Production `sqlx::PgPool` backend with transactional ETag concurrency checks (`FOR UPDATE`), monotonic `sync_token` + `dav_sync_log` tombstones, `dav_acls`, and `dav_schedule_messages`.
+     - `InMemoryDavStore` (`MemoryStore`): Thread-safe `tokio::sync::RwLock` backend for standalone dev mode and integration tests.
 
-## 3. ETag, CTag & Sync-Token Design
+4. **HTTP/WebDAV Server Layer (`davbay-server`)**
+   - `axum` router with `DefaultBodyLimit`, per-request `tokio::time::timeout`, and per-request `tracing::info_span!`.
+   - Pluggable `DavAuthBackend` trait with Argon2id Basic Auth + Bearer token verification (`Argon2Authenticator` / `StaticAuthenticator`).
+   - Full CalDAV, CardDAV, RFC 6578 Sync, RFC 3744 ACL enforcement, and RFC 6638 Scheduling (`/principals/{user}/inbox/` and `/outbox/`).
 
-- **ETag**: Every stored object computes a strong quoted SHA-256 digest (`"32-hex-chars"`). `PUT` and `DELETE` honor `If-Match` and `If-None-Match: *` atomically inside `DavStore`, returning `412 Precondition Failed` on conflicts to prevent lost updates across devices.
-- **Sync-Token**: Each collection maintains a monotonically increasing `BIGINT` `sync_token` (starting at `1`), serialized as `urn:davbay:sync:<N>`.
-- **CTag**: Derived from `ctag-<collection-uuid>-<sync_token>`, allowing older clients that poll `CS:getctag` to detect changes without a full `Depth: 1` listing.
-- **Tombstones**: Every `PUT` and `DELETE` appends a row to `sync_changes(collection_id, sync_token, href_name, deleted)`. When a client sends `REPORT sync-collection` with a prior token, `DavStore::changes_since` deduplicates by `href_name` and emits `404 Not Found` entries for deleted resources.
-
-## 4. PostgreSQL Schema (`migrations/0001_initial.sql`)
-
-- `principals`: User accounts (`id`, `username`, `display_name`, `email`).
-- `collections`: Calendars and address books (`owner_id`, `kind`, `slug`, `display_name`, `description`, `color`, `supported_components`, `ctag`, `sync_token`).
-- `dav_objects`: Raw `.ics`/`.vcf` payloads alongside indexed metadata (`uid`, `etag`, `component_kind`, `dtstart`, `dtend`) for fast time-range queries.
-- `sync_changes`: Append-only RFC 6578 delta log indexed on `(collection_id, sync_token)`.
-- `collection_acls`: Per-collection principal privilege grants (RFC 3744).
+5. **Binary Layer (`davbay-cli`)**
+   - Startup-validated TOML configuration, `PgDavStore` / `InMemoryDavStore` wiring, `hash-password` helper, and graceful `SIGINT`/`SIGTERM` shutdown.

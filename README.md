@@ -1,8 +1,8 @@
 # davbay
 
-**davbay** is a lightweight, standards-compliant **CalDAV (RFC 4791)** and **CardDAV (RFC 6352)** server written from scratch in pure Rust.
+**davbay** is a production-grade, standards-compliant **CalDAV (RFC 4791)**, **CardDAV (RFC 6352)**, **WebDAV Sync (RFC 6578)**, **WebDAV ACL (RFC 3744)**, and **CalDAV Scheduling (RFC 6638)** server written from scratch in pure Rust (`#![forbid(unsafe_code)]`).
 
-It is built both as a **standalone CalDAV/CardDAV daemon & library suite** (an alternative to Radicale, Baïkal, or SabreDAV) and as the groupware backend engine of **[Mailox](https://github.com/foisalislambd/mailox)** — replacing Mailcow's `sogo-mailcow` + `memcached-mailcow` CalDAV/CardDAV stack with a single async Rust crate using a fraction of the RAM.
+It is built both as a **standalone CalDAV/CardDAV daemon & library suite** (an alternative to Radicale, Baïkal, or SabreDAV) and as the groupware backend engine of **[Mailox](https://github.com/foisalislambd/mailox)** — replacing Mailcow's `sogo-mailcow` + `memcached-mailcow` CalDAV/CardDAV stack with a single async Rust workspace using a fraction of the RAM.
 
 ---
 
@@ -10,11 +10,13 @@ It is built both as a **standalone CalDAV/CardDAV daemon & library suite** (an a
 
 | Crate | Purpose |
 | --- | --- |
-| `davbay-xml` | WebDAV (RFC 4918), CalDAV (RFC 4791), CardDAV (RFC 6352), and Sync Collection (RFC 6578) XML request parser and `207 Multi-Status` serializer |
-| `davbay-formats` | iCalendar (`VCALENDAR`/`VEVENT`/`VTODO`, RFC 5545) and vCard (3.0 & 4.0, RFC 6350) parser, validator, and metadata/time-range extractor |
-| `davbay-store` | Async `DavStore` storage trait, ETag/CTag/sync-token tracking, WebDAV ACLs (RFC 3744), PostgreSQL schema (`migrations/0001_initial.sql`), and thread-safe `MemoryStore` |
-| `davbay-server` | Async `axum` HTTP/WebDAV server with `.well-known` discovery, `PROPFIND`, `PROPPATCH`, `REPORT`, `MKCALENDAR`, `MKCOL`, `GET`, `PUT`, `DELETE`, and pluggable `Authenticator` trait |
-| `davbay-cli` | Standalone `davbay` binary (`serve`, `principal create`, `migration`) with TOML configuration and structured `tracing` |
+| `davbay-ical` | RFC 5545 iCalendar parser & serializer (75-octet folding), timezone-aware (`chrono-tz`) RRULE recurrence engine (`DAILY`/`WEEKLY`/`MONTHLY`/`YEARLY`, ordinals like `2MO`/`-1FR`, `EXDATE`, `RDATE`, `RECURRENCE-ID` overrides, DoS-bounded expansion), time-range queries, and `VFREEBUSY` calculator |
+| `davbay-vcard` | RFC 6350 (vCard 4.0) & RFC 2426 (vCard 3.0) parser & serializer preserving Apple/Thunderbird `item1.` property groups, plus full RFC 6352 `addressbook-query` filter evaluator (`contains`, `equals`, `starts-with`, `ends-with`, `is-not-defined`, `negate-condition`, `anyof`/`allof`, `param-filter`) |
+| `davbay-formats` | Unified facade crate re-exporting `davbay-ical` and `davbay-vcard` |
+| `davbay-xml` | WebDAV (RFC 4918), CalDAV (RFC 4791), CardDAV (RFC 6352), Sync Collection (RFC 6578), and CalDAV Scheduling (RFC 6638) XML request parser and `207 Multi-Status` / `<C:schedule-response>` serializer |
+| `davbay-store` | Async `DavStore` trait, production PostgreSQL (`sqlx`) `PgDavStore`, embedded SQL migrations (`dav_principals`, `dav_collections`, `dav_objects`, `dav_sync_log`, `dav_acls`, `dav_schedule_messages`), atomic SHA-256 ETag concurrency, and `InMemoryDavStore` |
+| `davbay-server` | Async `axum` HTTP/WebDAV server with `.well-known` discovery, `OPTIONS`, `PROPFIND`, `PROPPATCH`, `MKCALENDAR`, `MKCOL`, `GET`/`HEAD`/`PUT`/`DELETE`, full `REPORT` dispatcher, RFC 6638 inbox/outbox scheduling, Argon2id Basic & Bearer auth, request timeouts, body limits, and structured `tracing` spans |
+| `davbay-cli` | Standalone `davbay` binary (`serve`, `principal create`, `migration`, `hash-password`) with startup config validation and graceful `SIGINT`/`SIGTERM` shutdown |
 
 ---
 
@@ -22,25 +24,17 @@ It is built both as a **standalone CalDAV/CardDAV daemon & library suite** (an a
 
 | Capability | Mailcow (`sogo-mailcow`) | `davbay` | Notes |
 | --- | --- | --- | --- |
-| CalDAV (RFC 4791) | Yes (Objective-C / GNUstep) | **Yes** | `MKCALENDAR`, `PROPFIND`, `PROPPATCH`, `PUT`/`GET`/`DELETE`, `calendar-query`, `calendar-multiget` |
-| CardDAV (RFC 6352) | Yes | **Yes** | `MKCOL`, `PUT`/`GET`/`DELETE`, `addressbook-query`, `addressbook-multiget` |
+| CalDAV (RFC 4791) | Yes (Objective-C / GNUstep) | **Yes** | `MKCALENDAR`, `PROPFIND`, `PROPPATCH`, `PUT`/`GET`/`DELETE`, RRULE-expanded `calendar-query`, `calendar-multiget`, `free-busy-query` |
+| RRULE Expansion (RFC 5545) | Yes | **Yes** | `DAILY`/`WEEKLY`/`MONTHLY`/`YEARLY`, `INTERVAL`, `COUNT`, `UNTIL`, `BYDAY` ordinals, `BYMONTHDAY`, `BYMONTH`, `WKST`, `EXDATE`, `RDATE`, `RECURRENCE-ID`, `chrono-tz` DST |
+| CardDAV (RFC 6352) | Yes | **Yes** | vCard 3.0 & 4.0, Apple `item1.` groups, `MKCOL`, full `addressbook-query` & `addressbook-multiget` |
+| CalDAV Scheduling (RFC 6638) | Yes | **Yes** | `/principals/{user}/inbox/` & `outbox/` `POST` free-busy & iTIP `REQUEST`/`REPLY`/`CANCEL` local delivery |
 | Service Discovery (RFC 6764) | Nginx rewrite | **Built-in** | `/.well-known/caldav` and `/.well-known/carddav` -> `301 /dav/` |
 | Delta Sync (RFC 6578) | Yes | **Yes** | Monotonic `sync-token` + `404 Not Found` deletion tombstones + `CS:getctag` |
 | ETag Concurrency | Yes | **Yes** | Atomic `If-Match` / `If-None-Match: *` returning `412 Precondition Failed` |
-| Sharing & ACLs (RFC 3744) | Yes | **Core trait & SQL** | Per-collection principal privilege grants in `DavStore` & PostgreSQL schema |
-| Storage Backend | MariaDB + Memcached | **PostgreSQL 15+** | Clean `DavStore` trait + `0001_initial.sql` + `MemoryStore` for dev/tests |
-| Auth Integration | SOGo / Dovecot | **Pluggable trait** | `Authenticator` trait supporting HTTP Basic & Bearer tokens |
-| Typical RAM Footprint | ~500 MB–1.5 GB | **< 30 MB** | Single async Tokio/Axum binary, zero `unsafe` code |
-
----
-
-## Client Compatibility
-
-`davbay` implements the discovery and sync flows expected by major CalDAV/CardDAV clients:
-
-- **Apple Calendar & Apple Contacts (macOS / iOS)**: `.well-known/caldav` & `.well-known/carddav` discovery -> `PROPFIND /dav/` (`current-user-principal`) -> principal `calendar-home-set` / `addressbook-home-set` -> `CS:getctag`, `A:calendar-color`, and `calendar-multiget`.
-- **Mozilla Thunderbird**: Auto-discovery via `.well-known`, `PROPFIND`, `calendar-query` with time-range filtering, `PROPPATCH` displayname/color updates, and `ETag` conflict detection.
-- **DAVx5 (Android)**: Full RFC 6578 `sync-collection` incremental sync with `sync-token` and deletion tombstones, plus `MKCALENDAR` / extended `MKCOL`.
+| Sharing & ACLs (RFC 3744) | Yes | **Yes** | Per-collection principal grants (`read`/`write`/`admin`/granular) enforced on all handlers |
+| Storage Backend | MariaDB + Memcached | **PostgreSQL 15+ (`sqlx`)** | `PgDavStore` + `migrations/0001_initial.sql` + `InMemoryDavStore` for dev/tests |
+| Auth Integration | SOGo / Dovecot | **Argon2id + Pluggable `DavAuthBackend`** | HTTP Basic (Argon2id) & Bearer tokens |
+| Typical RAM Footprint | ~500 MB–1.5 GB | **< 30 MB** | Single async Tokio/Axum binary, `#![forbid(unsafe_code)]` |
 
 ---
 
@@ -50,22 +44,15 @@ It is built both as a **standalone CalDAV/CardDAV daemon & library suite** (an a
 # 1. Copy the example configuration
 cp davbay.example.toml davbay.toml
 
-# 2. Run the standalone server
+# 2. (Optional) Generate an Argon2id password hash
+cargo run --bin davbay -- hash-password "my-strong-password"
+
+# 3. Run the standalone server
 cargo run --bin davbay -- serve --config davbay.toml
 
-# 3. Verify health and .well-known discovery
+# 4. Verify health and .well-known discovery
 curl -i http://127.0.0.1:8080/healthz
 curl -i http://127.0.0.1:8080/.well-known/caldav
-
-# 4. Run a PROPFIND as the bootstrap user "alice"
-curl -i -X PROPFIND -u alice:change-me-in-production \
-  -H "Depth: 0" http://127.0.0.1:8080/dav/
-```
-
-To inspect the PostgreSQL schema migration:
-
-```bash
-cargo run --bin davbay -- migration > 0001_initial.sql
 ```
 
 ---
@@ -77,15 +64,3 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
-
----
-
-## Documentation
-
-- [Architecture Guide](docs/architecture.md)
-- [Configuration Reference](docs/configuration.md)
-- [Contributing Guide](CONTRIBUTING.md)
-
-## License
-
-Dual-licensed under **MIT OR Apache-2.0**. See [LICENSE](LICENSE).

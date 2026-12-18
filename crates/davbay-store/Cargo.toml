@@ -1,6 +1,6 @@
 [package]
 name = "davbay-store"
-description = "Storage trait, PostgreSQL migrations, ETag/CTag/sync-token tracking, ACLs, and in-memory store for davbay"
+description = "Storage trait, PostgreSQL (sqlx) PgDavStore, migrations, ETag/CTag/sync-token tracking, ACLs, scheduling, and in-memory store for davbay"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,6 +17,7 @@ chrono.workspace = true
 hex.workspace = true
 serde.workspace = true
 sha2.workspace = true
+sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 uuid.workspace = true

@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/davbay-xml",
+    "crates/davbay-ical",
+    "crates/davbay-vcard",
     "crates/davbay-formats",
     "crates/davbay-store",
     "crates/davbay-server",
@@ -9,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT OR Apache-2.0"
@@ -35,24 +37,31 @@ too_many_lines = "allow"
 doc_markdown = "allow"
 
 [workspace.dependencies]
-davbay-xml = { path = "crates/davbay-xml", version = "0.1.0" }
-davbay-formats = { path = "crates/davbay-formats", version = "0.1.0" }
-davbay-store = { path = "crates/davbay-store", version = "0.1.0" }
-davbay-server = { path = "crates/davbay-server", version = "0.1.0" }
+davbay-xml = { path = "crates/davbay-xml", version = "0.2.0" }
+davbay-ical = { path = "crates/davbay-ical", version = "0.2.0" }
+davbay-vcard = { path = "crates/davbay-vcard", version = "0.2.0" }
+davbay-formats = { path = "crates/davbay-formats", version = "0.2.0" }
+davbay-store = { path = "crates/davbay-store", version = "0.2.0" }
+davbay-server = { path = "crates/davbay-server", version = "0.2.0" }
 
+anyhow = "1"
+argon2 = "0.5"
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
 hex = "0.4"
 http = "1"
 http-body-util = "0.1"
 quick-xml = "0.37"
+reqwest = { version = "0.12", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "uuid", "migrate"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 toml = "0.8"

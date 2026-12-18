@@ -1,5 +1,6 @@
 //! Async Axum HTTP/WebDAV server implementing CalDAV (RFC 4791),
-//! CardDAV (RFC 6352), WebDAV (RFC 4918), and Sync Collection (RFC 6578).
+//! CardDAV (RFC 6352), WebDAV (RFC 4918), Sync Collection (RFC 6578),
+//! WebDAV ACL (RFC 3744), and CalDAV Scheduling (RFC 6638).
 
 pub mod auth;
 pub mod error;
@@ -7,14 +8,22 @@ pub mod handlers;
 pub mod props;
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::Router;
+use tracing::Instrument;
 
 use davbay_store::DavStore;
 
-pub use auth::{AuthCredentials, AuthError, Authenticator, StaticAuthenticator};
+pub use auth::{
+    hash_password_argon2id, verify_password_argon2id, Argon2Authenticator, AuthCredentials,
+    AuthError, Authenticator, DavAuthBackend, StaticAuthenticator,
+};
 pub use error::ServerError;
 
 /// Configuration options for the HTTP/WebDAV server.
@@ -26,6 +35,8 @@ pub struct ServerConfig {
     pub realm: String,
     /// Maximum HTTP request body size in bytes (default 10 MiB).
     pub max_body_bytes: usize,
+    /// Per-request processing timeout (default 30 seconds).
+    pub request_timeout: Duration,
 }
 
 impl Default for ServerConfig {
@@ -34,6 +45,7 @@ impl Default for ServerConfig {
             base_path: "/dav".into(),
             realm: "davbay".into(),
             max_body_bytes: 10 * 1024 * 1024,
+            request_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -57,12 +69,36 @@ impl<S, A> AppState<S, A> {
     }
 }
 
+async fn trace_and_timeout<S, A>(
+    State(state): State<Arc<AppState<S, A>>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let timeout = state.config.request_timeout;
+    let span = tracing::info_span!("dav_request", %method, %path);
+
+    async move {
+        if let Ok(resp) = tokio::time::timeout(timeout, next.run(req)).await {
+            tracing::info!(status = resp.status().as_u16(), "request completed");
+            resp
+        } else {
+            tracing::warn!(timeout_ms = timeout.as_millis(), "request timed out");
+            (StatusCode::GATEWAY_TIMEOUT, "request timeout").into_response()
+        }
+    }
+    .instrument(span)
+    .await
+}
+
 /// Build the complete Axum `Router` with `.well-known` discovery, health check,
-/// and CalDAV/CardDAV endpoints.
+/// CalDAV/CardDAV endpoints, RFC 6638 scheduling inbox/outbox, tracing spans,
+/// request timeouts, and body size limits.
 pub fn build_router<S, A>(state: Arc<AppState<S, A>>) -> Router
 where
     S: DavStore + 'static,
-    A: Authenticator + 'static,
+    A: DavAuthBackend + 'static,
 {
     let limit = state.config.max_body_bytes;
     let base = state.config.base_path.trim_end_matches('/').to_owned();
@@ -87,6 +123,26 @@ where
         .route(
             &format!("{base}/principals/{{username}}/"),
             any(handlers::principal_resource::<S, A>),
+        )
+        .route(
+            &format!("{base}/principals/{{username}}/inbox"),
+            any(handlers::schedule_inbox::<S, A>),
+        )
+        .route(
+            &format!("{base}/principals/{{username}}/inbox/"),
+            any(handlers::schedule_inbox::<S, A>),
+        )
+        .route(
+            &format!("{base}/principals/{{username}}/inbox/{{msg_id}}"),
+            any(handlers::schedule_inbox_item::<S, A>),
+        )
+        .route(
+            &format!("{base}/principals/{{username}}/outbox"),
+            any(handlers::schedule_outbox::<S, A>),
+        )
+        .route(
+            &format!("{base}/principals/{{username}}/outbox/"),
+            any(handlers::schedule_outbox::<S, A>),
         )
         .route(
             &format!("{base}/calendars/{{username}}"),
@@ -129,5 +185,9 @@ where
             any(handlers::addressbook_object::<S, A>),
         )
         .layer(DefaultBodyLimit::max(limit))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            trace_and_timeout::<S, A>,
+        ))
         .with_state(state)
 }

@@ -2,8 +2,9 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use thiserror::Error;
 
-use davbay_formats::FormatError;
+use davbay_ical::IcalError;
 use davbay_store::StoreError;
+use davbay_vcard::VCardError;
 use davbay_xml::XmlError;
 
 use crate::auth::AuthError;
@@ -42,8 +43,14 @@ impl From<XmlError> for ServerError {
     }
 }
 
-impl From<FormatError> for ServerError {
-    fn from(err: FormatError) -> Self {
+impl From<IcalError> for ServerError {
+    fn from(err: IcalError) -> Self {
+        Self::BadRequest(err.to_string())
+    }
+}
+
+impl From<VCardError> for ServerError {
+    fn from(err: VCardError) -> Self {
         Self::BadRequest(err.to_string())
     }
 }

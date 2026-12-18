@@ -60,6 +60,23 @@ impl CollectionKind {
             Self::Addressbook => "addressbooks",
         }
     }
+
+    /// Return the database string representation (`"calendar"` or `"addressbook"`).
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Calendar => "calendar",
+            Self::Addressbook => "addressbook",
+        }
+    }
+
+    /// Parse from database string representation.
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "calendar" => Some(Self::Calendar),
+            "addressbook" => Some(Self::Addressbook),
+            _ => None,
+        }
+    }
 }
 
 /// A calendar or address book collection belonging to a principal.
@@ -168,12 +185,13 @@ pub struct SyncChange {
     pub object: Option<DavObject>,
 }
 
-/// WebDAV ACL privileges (RFC 3744).
+/// WebDAV ACL privileges (RFC 3744) including `read`, `write`, `admin`, and granular DAV privileges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AclPrivilege {
     Read,
     Write,
+    Admin,
     WriteProperties,
     WriteContent,
     Bind,
@@ -183,11 +201,12 @@ pub enum AclPrivilege {
 }
 
 impl AclPrivilege {
-    /// Return the WebDAV XML privilege element name.
+    /// Return the WebDAV XML / database privilege name.
     pub fn as_dav_name(self) -> &'static str {
         match self {
             Self::Read => "read",
             Self::Write => "write",
+            Self::Admin => "admin",
             Self::WriteProperties => "write-properties",
             Self::WriteContent => "write-content",
             Self::Bind => "bind",
@@ -195,6 +214,41 @@ impl AclPrivilege {
             Self::ReadAcl => "read-acl",
             Self::All => "all",
         }
+    }
+
+    /// Parse a WebDAV XML / database privilege name.
+    pub fn from_dav_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "read" => Some(Self::Read),
+            "write" => Some(Self::Write),
+            "admin" => Some(Self::Admin),
+            "write-properties" => Some(Self::WriteProperties),
+            "write-content" => Some(Self::WriteContent),
+            "bind" => Some(Self::Bind),
+            "unbind" => Some(Self::Unbind),
+            "read-acl" => Some(Self::ReadAcl),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    /// Return whether `granted` satisfies `required`.
+    pub fn satisfies(granted: &[Self], required: Self) -> bool {
+        if granted.contains(&Self::All)
+            || granted.contains(&Self::Admin)
+            || granted.contains(&required)
+        {
+            return true;
+        }
+        if granted.contains(&Self::Write)
+            && matches!(
+                required,
+                Self::Read | Self::WriteProperties | Self::WriteContent | Self::Bind | Self::Unbind
+            )
+        {
+            return true;
+        }
+        false
     }
 }
 
@@ -204,4 +258,58 @@ pub struct AclEntry {
     pub collection_id: Uuid,
     pub grantee_principal_id: Uuid,
     pub privileges: Vec<AclPrivilege>,
+}
+
+/// RFC 6638 CalDAV Scheduling mailbox kind (`inbox` or `outbox`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScheduleBoxKind {
+    Inbox,
+    Outbox,
+}
+
+impl ScheduleBoxKind {
+    /// Return the database string representation (`"inbox"` or `"outbox"`).
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Inbox => "inbox",
+            Self::Outbox => "outbox",
+        }
+    }
+
+    /// Parse from database string representation.
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "inbox" => Some(Self::Inbox),
+            "outbox" => Some(Self::Outbox),
+            _ => None,
+        }
+    }
+}
+
+/// A stored RFC 6638 CalDAV scheduling iTIP message in a principal's inbox or outbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleMessage {
+    pub id: Uuid,
+    pub principal_id: Uuid,
+    pub box_kind: ScheduleBoxKind,
+    pub sender: String,
+    pub recipient: String,
+    pub method: String,
+    pub uid: String,
+    pub etag: String,
+    pub data: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Parameters for storing a new RFC 6638 scheduling message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewScheduleMessage {
+    pub principal_id: Uuid,
+    pub box_kind: ScheduleBoxKind,
+    pub sender: String,
+    pub recipient: String,
+    pub method: String,
+    pub uid: String,
+    pub data: String,
 }

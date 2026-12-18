@@ -1,26 +1,29 @@
 mod config;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
-use tracing::{info, warn};
+use tracing::info;
 use tracing_subscriber::EnvFilter;
 
-use davbay_server::{build_router, AppState, ServerConfig, StaticAuthenticator};
-use davbay_store::{DavStore, MemoryStore, NewPrincipal, INITIAL_MIGRATION_SQL};
+use davbay_server::{
+    build_router, hash_password_argon2id, AppState, ServerConfig, StaticAuthenticator,
+};
+use davbay_store::{
+    DavStore, InMemoryDavStore, NewPrincipal, PgDavStore, StoreError, INITIAL_MIGRATION_SQL,
+};
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, BootstrapPrincipal};
 
+/// `davbay` — standalone CalDAV, CardDAV, and WebDAV Sync server for the Mailox suite.
 #[derive(Debug, Parser)]
-#[command(
-    name = "davbay",
-    version,
-    about = "Lightweight Rust CalDAV & CardDAV server (Mailox / Mailcow SOGo replacement)"
-)]
+#[command(name = "davbay", version, about)]
 struct Cli {
-    /// Path to davbay TOML configuration file.
-    #[arg(short, long, global = true, env = "DAVBAY_CONFIG")]
+    /// Path to a TOML configuration file.
+    #[arg(short, long, env = "DAVBAY_CONFIG")]
     config: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -29,10 +32,10 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Start the HTTP/WebDAV CalDAV & CardDAV server.
+    /// Start the HTTP CalDAV/CardDAV server.
     Serve {
-        /// Override the bind address (e.g. 0.0.0.0:8080).
-        #[arg(short, long, env = "DAVBAY_BIND")]
+        /// Override the bind address from configuration (e.g. `0.0.0.0:8080`).
+        #[arg(long, env = "DAVBAY_BIND")]
         bind: Option<String>,
     },
     /// Manage user principals.
@@ -40,13 +43,18 @@ enum Commands {
         #[command(subcommand)]
         action: PrincipalAction,
     },
-    /// Print the embedded PostgreSQL initial schema migration SQL.
+    /// Print the embedded PostgreSQL SQL migration to stdout.
     Migration,
+    /// Hash a password with Argon2id for use in `davbay.toml`.
+    HashPassword {
+        /// Plaintext password to hash.
+        password: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 enum PrincipalAction {
-    /// Create a new principal and validate its configuration.
+    /// Provision a principal with default calendar and contacts collections.
     Create {
         #[arg(long)]
         username: String,
@@ -69,62 +77,89 @@ fn init_tracing(filter: &str, format: &str) {
     }
 }
 
+async fn bootstrap_principals<S: DavStore>(
+    store: &S,
+    principals: &[BootstrapPrincipal],
+    mut auth: StaticAuthenticator,
+) -> Result<StaticAuthenticator> {
+    for p in principals {
+        let existing = store.get_principal_by_username(&p.username).await;
+        if matches!(existing, Err(StoreError::NotFound)) {
+            if p.create_defaults {
+                store
+                    .provision_principal_with_defaults(&p.username, &p.display_name, &p.email)
+                    .await
+                    .with_context(|| format!("failed to provision principal {}", p.username))?;
+            } else {
+                store
+                    .create_principal(NewPrincipal {
+                        username: p.username.clone(),
+                        display_name: p.display_name.clone(),
+                        email: p.email.clone(),
+                    })
+                    .await
+                    .with_context(|| format!("failed to create principal {}", p.username))?;
+            }
+            info!(username = %p.username, "provisioned bootstrap principal");
+        }
+        auth = auth.with_user(p.username.clone(), p.password.clone());
+    }
+    Ok(auth)
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<()> {
     let cli = Cli::parse();
     let cfg = AppConfig::load(cli.config.as_deref())?;
+    init_tracing(&cfg.logging.filter, &cfg.logging.format);
 
     match cli.command {
         Commands::Serve { bind } => {
-            init_tracing(&cfg.logging.filter, &cfg.logging.format);
-
-            if cfg.storage.backend != "memory" {
-                warn!(
-                    backend = %cfg.storage.backend,
-                    has_database_url = cfg.storage.database_url.is_some(),
-                    max_connections = cfg.storage.max_connections,
-                    "PostgreSQL driver is configured via Mailox/external DavStore; falling back to in-memory store in standalone CLI"
-                );
-            }
-
-            let store = MemoryStore::new();
+            let bind_addr = bind.unwrap_or_else(|| cfg.server.bind.clone());
             let mut auth = StaticAuthenticator::new();
             for (token, user) in &cfg.auth.bearer_tokens {
                 auth = auth.with_bearer_token(token.clone(), user.clone());
             }
 
-            for p in &cfg.principals {
-                if p.create_defaults {
-                    store
-                        .provision_principal_with_defaults(&p.username, &p.display_name, &p.email)
-                        .await?;
-                } else {
-                    store
-                        .create_principal(NewPrincipal {
-                            username: p.username.clone(),
-                            display_name: p.display_name.clone(),
-                            email: p.email.clone(),
-                        })
-                        .await?;
-                }
-                auth = auth.with_user(p.username.clone(), p.password.clone());
-                info!(username = %p.username, "provisioned bootstrap principal");
-            }
-
-            let bind_addr = bind.unwrap_or(cfg.server.bind);
             let server_cfg = ServerConfig {
-                base_path: cfg.server.base_path,
-                realm: cfg.auth.realm,
+                base_path: cfg.server.base_path.clone(),
+                realm: cfg.auth.realm.clone(),
                 max_body_bytes: cfg.server.max_body_bytes,
+                request_timeout: Duration::from_secs(cfg.server.request_timeout_secs),
             };
-            let state = AppState::new(store, auth, server_cfg);
-            let router = build_router(state);
 
-            let listener = TcpListener::bind(&bind_addr).await?;
-            info!(addr = %bind_addr, "davbay listening");
-            axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown_signal())
-                .await?;
+            let listener = TcpListener::bind(&bind_addr)
+                .await
+                .with_context(|| format!("failed to bind {bind_addr}"))?;
+
+            if cfg.storage.backend == "postgres" {
+                let db_url = cfg
+                    .storage
+                    .database_url
+                    .as_deref()
+                    .context("storage.database_url is required for postgres backend")?;
+                let store = PgDavStore::connect(db_url, cfg.storage.max_connections)
+                    .await
+                    .context("failed to connect to PostgreSQL")?;
+                store
+                    .migrate()
+                    .await
+                    .context("failed to run PostgreSQL migrations")?;
+                let auth = bootstrap_principals(&store, &cfg.principals, auth).await?;
+                let router = build_router(AppState::new(store, auth, server_cfg));
+                info!(addr = %bind_addr, backend = "postgres", "davbay listening");
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(shutdown_signal())
+                    .await?;
+            } else {
+                let store = InMemoryDavStore::new();
+                let auth = bootstrap_principals(&store, &cfg.principals, auth).await?;
+                let router = build_router(AppState::new(store, auth, server_cfg));
+                info!(addr = %bind_addr, backend = "memory", "davbay listening");
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(shutdown_signal())
+                    .await?;
+            }
         }
         Commands::Principal {
             action:
@@ -134,7 +169,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     display_name,
                 },
         } => {
-            let store = MemoryStore::new();
+            let store = InMemoryDavStore::new();
             let display = display_name.unwrap_or_else(|| username.clone());
             let created = store
                 .provision_principal_with_defaults(&username, &display, &email)
@@ -147,12 +182,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Migration => {
             print!("{INITIAL_MIGRATION_SQL}");
         }
+        Commands::HashPassword { password } => {
+            let hash = hash_password_argon2id(&password)?;
+            println!("{hash}");
+        }
     }
 
     Ok(())
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-    info!("received shutdown signal, stopping davbay");
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sigterm.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
+    info!("received shutdown signal, stopping davbay gracefully");
 }

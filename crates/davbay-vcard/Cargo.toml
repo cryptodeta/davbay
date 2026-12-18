@@ -1,0 +1,15 @@
+[package]
+name = "davbay-vcard"
+description = "RFC 6350 (vCard 4.0) and RFC 2426 (vCard 3.0) parser, serializer, and CardDAV query filter engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true

@@ -11,7 +11,7 @@ env:
 
 jobs:
   check:
-    name: Format, Clippy & Test
+    name: Format, Clippy, Test & Gate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,11 +30,54 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run tests
+      - name: Run unit & live-HTTP E2E tests
         run: cargo test --workspace --verbose
+
+      - name: Run capability gate
+        run: python3 tools/check.py --all
 
       - name: Build release binary
         run: cargo build --release --bin davbay
+
+  postgres-integration:
+    name: Live PostgreSQL 17 Integration Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: davbay
+          POSTGRES_PASSWORD: davbay
+          POSTGRES_DB: davbay_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run live PostgreSQL integration tests
+        env:
+          DATABASE_URL: postgres://davbay:davbay@localhost:5432/davbay_test
+        run: cargo test --workspace -- --ignored --nocapture
+
+  docker:
+    name: Production Docker Image Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build production Docker image
+        run: docker build -t davbay:ci .
 
   security:
     name: Cargo Deny & Cargo Audit

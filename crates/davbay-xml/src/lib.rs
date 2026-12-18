@@ -10,10 +10,11 @@ pub use error::XmlError;
 pub use ns::{PropertyName, NS_APPLE_ICAL, NS_CALDAV, NS_CARDDAV, NS_CS, NS_DAV};
 pub use request::{
     parse_acl, parse_lockinfo, parse_mkcalendar, parse_mkcol, parse_propfind, parse_proppatch,
-    parse_report, AclRequest, AddressbookFilter, CalendarFilter, LockInfoRequest,
-    MkcalendarRequest, MkcolRequest, PrincipalPropertySearchClause, PropUpdate, PropfindRequest,
-    ProppatchRequest, ReportRequest, TimeRange, XmlAce, XmlAcePrincipal, XmlFilterTest,
-    XmlLockScope, XmlMatchType, XmlParamFilter, XmlPropFilter, XmlTextMatch,
+    parse_report, validate_xml_security, AclRequest, AddressbookFilter, CalendarFilter,
+    LockInfoRequest, MkcalendarRequest, MkcolRequest, PrincipalPropertySearchClause, PropUpdate,
+    PropfindRequest, ProppatchRequest, ReportRequest, TimeRange, XmlAce, XmlAcePrincipal,
+    XmlFilterTest, XmlLockScope, XmlMatchType, XmlParamFilter, XmlPropFilter, XmlTextMatch,
+    MAX_XML_BODY_BYTES, MAX_XML_DEPTH,
 };
 pub use response::{
     serialize_lock_prop, serialize_principal_search_property_set, AceXml, ActiveLockXml,

@@ -26,4 +26,8 @@ pub enum XmlError {
     /// A required XML element or attribute was missing or malformed.
     #[error("invalid WebDAV XML structure: {0}")]
     InvalidStructure(String),
+
+    /// XML input violated security bounds (DTD/XXE, depth limit, or body size cap).
+    #[error("XML security policy violation: {0}")]
+    SecurityViolation(String),
 }

@@ -3,7 +3,7 @@ use std::fmt;
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Timelike, Utc, Weekday};
 
-use crate::datetime::{format_ical_utc, IcalDateTime};
+use crate::datetime::{format_ical_utc, IcalDateTime, VTimezoneDef};
 use crate::error::IcalError;
 
 /// Maximum number of RRULE expansion steps to protect against pathological rules.
@@ -51,7 +51,7 @@ impl ByDay {
     /// Parse a `BYDAY` token such as `MO`, `2TU`, `+3WE`, or `-1FR`.
     pub fn parse(raw: &str) -> Result<Self, IcalError> {
         let s = raw.trim().to_ascii_uppercase();
-        if s.len() < 2 {
+        if !s.is_ascii() || s.len() < 2 {
             return Err(IcalError::InvalidRRule(format!("invalid BYDAY: {raw}")));
         }
         let split = s.len() - 2;
@@ -341,7 +341,18 @@ impl RRule {
         dtstart: IcalDateTime,
         limit_end: Option<DateTime<Utc>>,
     ) -> Vec<DateTime<Utc>> {
-        let start_utc = dtstart.to_utc();
+        self.expand_with_vtz(dtstart, None, limit_end)
+    }
+
+    /// Expand this rule starting at `dtstart` using an optional custom `VTIMEZONE` definition
+    /// for DST-aware local-to-UTC resolution.
+    pub fn expand_with_vtz(
+        &self,
+        dtstart: IcalDateTime,
+        vtz: Option<&VTimezoneDef>,
+        limit_end: Option<DateTime<Utc>>,
+    ) -> Vec<DateTime<Utc>> {
+        let start_utc = dtstart.to_utc_with_vtz(vtz);
         let start_date = dtstart.local_date();
         let start_time = dtstart.local_time();
 
@@ -366,7 +377,7 @@ impl RRule {
                 }
                 Frequency::Daily | Frequency::Weekly | Frequency::Monthly | Frequency::Yearly => {
                     let dates = self.date_candidates_for_step(start_date, step);
-                    self.expand_times_for_dates(dtstart, start_time, &dates)
+                    self.expand_times_for_dates(dtstart, vtz, start_time, &dates)
                 }
             };
             step = step.saturating_add(1);
@@ -534,6 +545,7 @@ impl RRule {
     fn expand_times_for_dates(
         &self,
         dtstart: IcalDateTime,
+        vtz: Option<&VTimezoneDef>,
         start_time: NaiveTime,
         dates: &[NaiveDate],
     ) -> Vec<DateTime<Utc>> {
@@ -543,7 +555,7 @@ impl RRule {
         if self.by_hour.is_empty() && self.by_minute.is_empty() && self.by_second.is_empty() {
             return dates
                 .iter()
-                .map(|&d| dtstart.with_local_date(d).to_utc())
+                .map(|&d| dtstart.with_local_date(d).to_utc_with_vtz(vtz))
                 .collect();
         }
 
@@ -577,7 +589,7 @@ impl RRule {
                         if let Some(t) =
                             NaiveTime::from_hms_opt(u32::from(h), u32::from(m), u32::from(s))
                         {
-                            set.insert(dtstart.with_local_date_time(d, t).to_utc());
+                            set.insert(dtstart.with_local_date_time(d, t).to_utc_with_vtz(vtz));
                         }
                     }
                 }
@@ -1081,6 +1093,7 @@ fn dates_for_week_no(year: i32, wn: i8, wkst: Weekday) -> Vec<NaiveDate> {
 pub struct Occurrence {
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
+    pub recurrence_id: Option<DateTime<Utc>>,
     pub cancelled: bool,
     pub transparent: bool,
     pub tentative: bool,
@@ -1113,15 +1126,50 @@ pub fn expand_recurrence_set(
     window_start: Option<DateTime<Utc>>,
     window_end: Option<DateTime<Utc>>,
 ) -> Vec<Occurrence> {
+    expand_recurrence_set_with_vtz(
+        dtstart,
+        None,
+        duration,
+        rrules,
+        rdates,
+        exdates,
+        &HashSet::new(),
+        overrides,
+        cancelled,
+        transparent,
+        tentative,
+        window_start,
+        window_end,
+    )
+}
+
+/// Expand a master component's recurrence set with optional custom `VTIMEZONE` DST resolution
+/// and date-only `EXDATE;VALUE=DATE` exclusions.
+#[allow(clippy::too_many_arguments)]
+pub fn expand_recurrence_set_with_vtz<S: std::hash::BuildHasher>(
+    dtstart: IcalDateTime,
+    vtz: Option<&VTimezoneDef>,
+    duration: Duration,
+    rrules: &[RRule],
+    rdates: &[DateTime<Utc>],
+    exdates: &[DateTime<Utc>],
+    exdate_dates: &HashSet<NaiveDate, S>,
+    overrides: &[RecurrenceOverride],
+    cancelled: bool,
+    transparent: bool,
+    tentative: bool,
+    window_start: Option<DateTime<Utc>>,
+    window_end: Option<DateTime<Utc>>,
+) -> Vec<Occurrence> {
     let mut starts: Vec<DateTime<Utc>> = Vec::new();
-    let base_start = dtstart.to_utc();
+    let base_start = dtstart.to_utc_with_vtz(vtz);
 
     if rrules.is_empty() {
         starts.push(base_start);
     } else {
         let limit_end = window_end.map(|we| we + Duration::days(1));
         for rule in rrules {
-            starts.extend(rule.expand(dtstart, limit_end));
+            starts.extend(rule.expand_with_vtz(dtstart, vtz, limit_end));
         }
         if !starts.contains(&base_start) {
             starts.push(base_start);
@@ -1140,7 +1188,7 @@ pub fn expand_recurrence_set(
     let mut out = Vec::new();
 
     for occ_start in starts {
-        if ex_set.contains(&occ_start) {
+        if ex_set.contains(&occ_start) || exdate_dates.contains(&occ_start.date_naive()) {
             continue;
         }
         if let Some(ov) = override_map.get(&occ_start) {
@@ -1149,6 +1197,7 @@ pub fn expand_recurrence_set(
                 out.push(Occurrence {
                     start: ov.start,
                     end: ov.end,
+                    recurrence_id: Some(ov.recurrence_id),
                     cancelled: ov.cancelled,
                     transparent: ov.transparent,
                     tentative: ov.tentative,
@@ -1162,6 +1211,7 @@ pub fn expand_recurrence_set(
             out.push(Occurrence {
                 start: occ_start,
                 end: occ_end,
+                recurrence_id: Some(occ_start),
                 cancelled,
                 transparent,
                 tentative,
@@ -1170,7 +1220,7 @@ pub fn expand_recurrence_set(
     }
 
     // Include any override whose original recurrence_id was outside the master window
-    // but whose rescheduled time lands inside the query window.
+    // (or excluded by EXDATE) but whose rescheduled time lands inside the query window.
     for (rec_id, ov) in override_map {
         if used_overrides.contains(&rec_id) || ov.cancelled {
             continue;
@@ -1179,6 +1229,7 @@ pub fn expand_recurrence_set(
             out.push(Occurrence {
                 start: ov.start,
                 end: ov.end,
+                recurrence_id: Some(ov.recurrence_id),
                 cancelled: ov.cancelled,
                 transparent: ov.transparent,
                 tentative: ov.tentative,

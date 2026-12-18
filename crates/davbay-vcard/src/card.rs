@@ -402,3 +402,29 @@ fn fold_line(line: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod adversarial_tests {
+    use super::VCard;
+
+    #[test]
+    fn adversarial_malformed_vcard_corpus_never_panics() {
+        let corpus = [
+            "",
+            "\r\n\t ",
+            "BEGIN:VCARD\r\n",
+            "BEGIN:VCARD\r\nEND:VCARD\r\n",
+            "BEGIN:VCARD\r\nVERSION:9.9\r\nFN:Test\r\nEND:VCARD\r\n",
+            "BEGIN:VCARD\r\nVERSION:4.0\r\n;::;;;\r\nitem1.TEL;TYPE=\"unterminated:123\r\nFN:🎉বাংলা\r\nEND:VCARD\r\n",
+            "BEGIN:VCARD\0\r\nVERSION:3.0\r\nN:;;;;;;\r\nADR;TYPE=WORK:;;123\r\nEND:VCARD\r\n",
+            "NOT A VCARD AT ALL",
+        ];
+        for sample in corpus {
+            if let Ok(card) = VCard::parse(sample) {
+                let _ = card.to_vcard_string();
+                let _ = card.uid();
+                let _ = card.fn_name();
+            }
+        }
+    }
+}

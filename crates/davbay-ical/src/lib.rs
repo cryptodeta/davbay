@@ -7,9 +7,10 @@ pub mod freebusy;
 pub mod lines;
 pub mod rrule;
 
-pub use calendar::{ComponentKind, ICalendar, IcalComponent};
+pub use calendar::{ComponentKind, ICalendar, IcalComponent, MAX_COMPONENT_DEPTH};
 pub use datetime::{
-    format_ical_utc, parse_ical_datetime, parse_ical_duration, resolve_tz, IcalDateTime,
+    format_ical_utc, parse_ical_datetime, parse_ical_duration, parse_utc_offset_secs, resolve_tz,
+    IcalDateTime, VTimezoneDef, VTimezoneMap, VTimezoneRule,
 };
 pub use error::IcalError;
 pub use freebusy::{build_free_busy_calendar, compute_busy_intervals, BusyInterval, BusyType};
@@ -350,5 +351,132 @@ END:VCALENDAR
             Some(Utc.with_ymd_and_hms(2026, 5, 1, 0, 0, 0).unwrap()),
             Some(Utc.with_ymd_and_hms(2026, 5, 2, 0, 0, 0).unwrap()),
         ));
+    }
+
+    #[test]
+    fn custom_vtimezone_dst_and_exdate_rdate_recurrence_id_expand_and_limit() {
+        // Custom non-IANA VTIMEZONE with DST rules:
+        // STANDARD: -0500 (1st Sunday of Nov at 02:00)
+        // DAYLIGHT: -0400 (2nd Sunday of Mar at 02:00 -> in 2026, Mar 8)
+        let raw = concat!(
+            "BEGIN:VCALENDAR\r\n",
+            "VERSION:2.0\r\n",
+            "PRODID:-//Mailox//Phase5//EN\r\n",
+            "BEGIN:VTIMEZONE\r\n",
+            "TZID:X-Mailox-Custom-East\r\n",
+            "BEGIN:STANDARD\r\n",
+            "DTSTART:19701101T020000\r\n",
+            "RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\r\n",
+            "TZOFFSETFROM:-0400\r\n",
+            "TZOFFSETTO:-0500\r\n",
+            "END:STANDARD\r\n",
+            "BEGIN:DAYLIGHT\r\n",
+            "DTSTART:19700308T020000\r\n",
+            "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\r\n",
+            "TZOFFSETFROM:-0500\r\n",
+            "TZOFFSETTO:-0400\r\n",
+            "END:DAYLIGHT\r\n",
+            "END:VTIMEZONE\r\n",
+            "BEGIN:VEVENT\r\n",
+            "UID:dst-custom@mailox.local\r\n",
+            "DTSTART;TZID=X-Mailox-Custom-East:20260301T090000\r\n",
+            "DTEND;TZID=X-Mailox-Custom-East:20260301T100000\r\n",
+            "RRULE:FREQ=WEEKLY;COUNT=4\r\n",
+            "EXDATE;TZID=X-Mailox-Custom-East:20260315T090000\r\n",
+            "RDATE;TZID=X-Mailox-Custom-East:20260325T090000\r\n",
+            "SUMMARY:Weekly Sync\r\n",
+            "END:VEVENT\r\n",
+            "BEGIN:VEVENT\r\n",
+            "UID:dst-custom@mailox.local\r\n",
+            "RECURRENCE-ID;TZID=X-Mailox-Custom-East:20260322T090000\r\n",
+            "DTSTART;TZID=X-Mailox-Custom-East:20260322T110000\r\n",
+            "DTEND;TZID=X-Mailox-Custom-East:20260322T120000\r\n",
+            "SUMMARY:Weekly Sync (Moved to 11am)\r\n",
+            "END:VEVENT\r\n",
+            "END:VCALENDAR\r\n"
+        );
+
+        let cal = ICalendar::parse(raw).expect("parse custom VTIMEZONE calendar");
+        let start = Utc.with_ymd_and_hms(2026, 3, 1, 0, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap();
+
+        let expanded = cal.expand_for_range(start, end);
+        // Expected 4 occurrences:
+        // 1) Mar 1 09:00 EST (-0500) -> 14:00Z
+        // 2) Mar 8 09:00 EDT (-0400) -> 13:00Z (DST transition at 02:00!)
+        // (Mar 15 excluded by EXDATE)
+        // 3) Mar 22 moved to 11:00 EDT (-0400) -> 15:00Z, RECURRENCE-ID 20260322T130000Z, updated summary
+        // 4) Mar 25 09:00 EDT (-0400) -> 13:00Z (added by RDATE)
+        assert_eq!(expanded.components.len(), 4);
+        assert_eq!(
+            expanded.components[0].property_value("DTSTART"),
+            Some("20260301T140000Z")
+        );
+        assert_eq!(
+            expanded.components[1].property_value("DTSTART"),
+            Some("20260308T130000Z")
+        );
+        assert_eq!(
+            expanded.components[2].property_value("DTSTART"),
+            Some("20260322T150000Z")
+        );
+        assert_eq!(
+            expanded.components[2].property_value("RECURRENCE-ID"),
+            Some("20260322T130000Z")
+        );
+        assert_eq!(
+            expanded.components[2].summary(),
+            Some("Weekly Sync (Moved to 11am)")
+        );
+        assert_eq!(
+            expanded.components[3].property_value("DTSTART"),
+            Some("20260325T130000Z")
+        );
+
+        // limit_recurrence_set for [Mar 1, Mar 20) keeps VTIMEZONE + master, drops Mar 22 override
+        let limited = cal.limit_recurrence_set(
+            Utc.with_ymd_and_hms(2026, 3, 1, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 3, 20, 0, 0, 0).unwrap(),
+        );
+        assert_eq!(limited.components.len(), 2); // VTIMEZONE + master VEVENT
+    }
+
+    #[test]
+    fn adversarial_malformed_ical_corpus_never_panics() {
+        let mut deep_nesting = String::from("BEGIN:VCALENDAR\r\n");
+        for _ in 0..=MAX_COMPONENT_DEPTH + 5 {
+            deep_nesting.push_str("BEGIN:VEVENT\r\n");
+        }
+        for _ in 0..=MAX_COMPONENT_DEPTH + 5 {
+            deep_nesting.push_str("END:VEVENT\r\n");
+        }
+        deep_nesting.push_str("END:VCALENDAR\r\n");
+        assert!(ICalendar::parse(&deep_nesting).is_err());
+
+        // Non-ASCII BYDAY must return Err without panicking on UTF-8 slice boundary
+        assert!(RRule::parse("FREQ=WEEKLY;BYDAY=🎉").is_err());
+        assert!(RRule::parse("FREQ=WEEKLY;BYDAY=é").is_err());
+        assert!(RRule::parse("FREQ=DAILY;INTERVAL=0").is_err());
+        assert!(RRule::parse("FREQ=DAILY;COUNT=99999999999999999999").is_err());
+
+        let corpus = [
+            "",
+            "\r\n\r\n",
+            "BEGIN:VCALENDAR\r\n",
+            "BEGIN:VCALENDAR\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART:not-a-date\r\nRRULE:FREQ=DAILY;BYDAY=🔥\r\nEXDATE;VALUE=DATE:bad\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Bad\r\nBEGIN:STANDARD\r\nDTSTART:bad\r\nTZOFFSETTO:+9999\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n",
+            "BEGIN:VCALENDAR\0\r\nSUMMARY;PARAM=\"unterminated:val\r\nEND:VCALENDAR\r\n",
+        ];
+        for sample in corpus {
+            if let Ok(cal) = ICalendar::parse(sample) {
+                let _ = cal.expand_events(None, None);
+                let _ = cal.expand_for_range(
+                    Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+                    Utc.with_ymd_and_hms(2026, 12, 31, 0, 0, 0).unwrap(),
+                );
+                let _ = cal.to_ical_string();
+            }
+        }
     }
 }

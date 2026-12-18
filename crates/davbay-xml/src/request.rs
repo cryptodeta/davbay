@@ -256,8 +256,87 @@ fn parse_bool_yes_no(raw: Option<&str>) -> bool {
     })
 }
 
+/// Maximum allowed XML request body size in bytes (2 MiB).
+pub const MAX_XML_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum allowed XML element nesting depth.
+pub const MAX_XML_DEPTH: usize = 64;
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Enforce strict XML security bounds prior to WebDAV parsing:
+/// - Caps raw body length at `MAX_XML_BODY_BYTES` (2 MiB).
+/// - Rejects `<!DOCTYPE` and `<!ENTITY` declarations (XXE & Billion Laughs defense).
+/// - Enforces maximum element nesting depth of `MAX_XML_DEPTH` (64).
+pub fn validate_xml_security(xml: &[u8]) -> Result<(), XmlError> {
+    if xml.len() > MAX_XML_BODY_BYTES {
+        return Err(XmlError::SecurityViolation(format!(
+            "XML body size {} exceeds maximum allowed {} bytes",
+            xml.len(),
+            MAX_XML_BODY_BYTES
+        )));
+    }
+    if contains_ascii_case_insensitive(xml, b"<!doctype")
+        || contains_ascii_case_insensitive(xml, b"<!entity")
+    {
+        return Err(XmlError::SecurityViolation(
+            "DOCTYPE and ENTITY declarations are forbidden".into(),
+        ));
+    }
+    if xml.iter().all(u8::is_ascii_whitespace) {
+        return Ok(());
+    }
+
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut depth: usize = 0;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::DocType(_)) => {
+                return Err(XmlError::SecurityViolation(
+                    "DOCTYPE declarations are forbidden".into(),
+                ));
+            }
+            Ok(Event::Start(_)) => {
+                depth = depth.saturating_add(1);
+                if depth > MAX_XML_DEPTH {
+                    return Err(XmlError::SecurityViolation(format!(
+                        "XML nesting depth exceeds maximum allowed {MAX_XML_DEPTH}"
+                    )));
+                }
+            }
+            Ok(Event::Empty(_)) => {
+                if depth.saturating_add(1) > MAX_XML_DEPTH {
+                    return Err(XmlError::SecurityViolation(format!(
+                        "XML nesting depth exceeds maximum allowed {MAX_XML_DEPTH}"
+                    )));
+                }
+            }
+            Ok(Event::End(_)) => {
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(e) => return Err(XmlError::Syntax(e)),
+        }
+        buf.clear();
+    }
+
+    Ok(())
+}
+
 /// Parse a WebDAV `PROPFIND` request body. An empty body defaults to `AllProp`.
 pub fn parse_propfind(xml: &[u8]) -> Result<PropfindRequest, XmlError> {
+    validate_xml_security(xml)?;
     if xml.iter().all(u8::is_ascii_whitespace) {
         return Ok(PropfindRequest::AllProp);
     }
@@ -346,6 +425,7 @@ pub fn parse_proppatch(xml: &[u8]) -> Result<ProppatchRequest, XmlError> {
         Set,
         Remove,
     }
+    validate_xml_security(xml)?;
 
     let mut reader = NsReader::from_reader(xml);
     reader.config_mut().trim_text(true);
@@ -455,6 +535,7 @@ pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
         PrincipalPropertySearch,
         PrincipalSearchPropertySet,
     }
+    validate_xml_security(xml)?;
 
     let mut reader = NsReader::from_reader(xml);
     reader.config_mut().trim_text(true);
@@ -794,6 +875,7 @@ pub fn parse_report(xml: &[u8]) -> Result<ReportRequest, XmlError> {
 
 /// Parse a CalDAV `MKCALENDAR` request body. Empty body is valid and yields defaults.
 pub fn parse_mkcalendar(xml: &[u8]) -> Result<MkcalendarRequest, XmlError> {
+    validate_xml_security(xml)?;
     if xml.iter().all(u8::is_ascii_whitespace) {
         return Ok(MkcalendarRequest::default());
     }
@@ -870,6 +952,7 @@ pub fn parse_mkcalendar(xml: &[u8]) -> Result<MkcalendarRequest, XmlError> {
 
 /// Parse an extended WebDAV `MKCOL` request body (RFC 5689, used for CardDAV address books).
 pub fn parse_mkcol(xml: &[u8]) -> Result<MkcolRequest, XmlError> {
+    validate_xml_security(xml)?;
     if xml.iter().all(u8::is_ascii_whitespace) {
         return Ok(MkcolRequest::default());
     }
@@ -945,6 +1028,7 @@ pub fn parse_mkcol(xml: &[u8]) -> Result<MkcolRequest, XmlError> {
 /// Parse a WebDAV `LOCK` request body (`<D:lockinfo>`, RFC 4918 §9.10).
 /// An empty body is valid for lock refresh and returns default exclusive lockinfo.
 pub fn parse_lockinfo(xml: &[u8]) -> Result<LockInfoRequest, XmlError> {
+    validate_xml_security(xml)?;
     if xml.iter().all(u8::is_ascii_whitespace) {
         return Ok(LockInfoRequest::default());
     }
@@ -1012,6 +1096,7 @@ pub fn parse_lockinfo(xml: &[u8]) -> Result<LockInfoRequest, XmlError> {
 
 /// Parse an RFC 3744 `ACL` request body (`<D:acl><D:ace>...</D:ace></D:acl>`).
 pub fn parse_acl(xml: &[u8]) -> Result<AclRequest, XmlError> {
+    validate_xml_security(xml)?;
     if xml.iter().all(u8::is_ascii_whitespace) {
         return Ok(AclRequest::default());
     }
@@ -1387,6 +1472,81 @@ mod tests {
                 assert_eq!(exp.end.as_deref(), Some("20260401T000000Z"));
             }
             other => panic!("unexpected report: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_xxe_billion_laughs_deep_nesting_and_oversized_xml() {
+        // XXE attempt
+        let xxe = br#"<?xml version="1.0"?>
+<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>
+<D:propfind xmlns:D="DAV:"><D:prop><D:displayname>&xxe;</D:displayname></D:prop></D:propfind>"#;
+        assert!(matches!(
+            parse_propfind(xxe),
+            Err(XmlError::SecurityViolation(_))
+        ));
+
+        // Billion laughs / entity expansion
+        let billion_laughs = br#"<?xml version="1.0"?>
+<!DOCTYPE lolz [
+  <!ENTITY lol "lol">
+  <!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">
+]>
+<D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>"#;
+        assert!(matches!(
+            parse_propfind(billion_laughs),
+            Err(XmlError::SecurityViolation(_))
+        ));
+
+        // Case-insensitive DOCTYPE / ENTITY on REPORT and ACL
+        let upper_entity = br#"<!entity x "y"><D:acl xmlns:D="DAV:"/>"#;
+        assert!(matches!(
+            parse_acl(upper_entity),
+            Err(XmlError::SecurityViolation(_))
+        ));
+
+        // Nesting depth > MAX_XML_DEPTH
+        let mut deep = String::from(r#"<D:propfind xmlns:D="DAV:">"#);
+        for _ in 0..=MAX_XML_DEPTH {
+            deep.push_str("<D:a>");
+        }
+        deep.push_str("<D:b/>");
+        for _ in 0..=MAX_XML_DEPTH {
+            deep.push_str("</D:a>");
+        }
+        deep.push_str("</D:propfind>");
+        assert!(matches!(
+            parse_propfind(deep.as_bytes()),
+            Err(XmlError::SecurityViolation(_))
+        ));
+
+        // Oversized XML body > MAX_XML_BODY_BYTES
+        let huge = vec![b' '; MAX_XML_BODY_BYTES + 1];
+        assert!(matches!(
+            parse_report(&huge),
+            Err(XmlError::SecurityViolation(_))
+        ));
+
+        // Adversarial malformed corpus: must never panic
+        let corpus: &[&[u8]] = &[
+            b"",
+            b"   \r\n\t ",
+            b"<",
+            b"<<<>>>",
+            b"<D:propfind xmlns:D=\"DAV:\"><D:prop>",
+            b"\xff\xfe\xfd\x00\x01\x02",
+            b"<?xml version=\"1.0\"?><unknown/>",
+            b"<D:report xmlns:D=\"DAV:\"><unclosed",
+            b"<C:calendar-query xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><C:filter><C:comp-filter/></C:filter></C:calendar-query>",
+        ];
+        for sample in corpus {
+            let _ = parse_propfind(sample);
+            let _ = parse_proppatch(sample);
+            let _ = parse_report(sample);
+            let _ = parse_mkcalendar(sample);
+            let _ = parse_mkcol(sample);
+            let _ = parse_lockinfo(sample);
+            let _ = parse_acl(sample);
         }
     }
 }

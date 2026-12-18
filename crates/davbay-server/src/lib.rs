@@ -6,6 +6,7 @@ pub mod auth;
 pub mod error;
 pub mod handlers;
 pub mod imip;
+pub mod metrics;
 pub mod props;
 
 use std::sync::Arc;
@@ -28,6 +29,7 @@ pub use auth::{
 };
 pub use error::ServerError;
 pub use imip::{ImipMailer, ImipMessage, NoopImipMailer, RecordingImipMailer, WebhookImipMailer};
+pub use metrics::DavMetrics;
 
 /// Configuration options for the HTTP/WebDAV server.
 #[derive(Debug, Clone)]
@@ -60,6 +62,7 @@ pub struct AppState<S, A> {
     pub auth: A,
     pub config: ServerConfig,
     pub imip: Arc<dyn ImipMailer>,
+    pub metrics: Arc<DavMetrics>,
 }
 
 impl<S, A> AppState<S, A> {
@@ -70,6 +73,7 @@ impl<S, A> AppState<S, A> {
             auth,
             config,
             imip: Arc::new(NoopImipMailer),
+            metrics: Arc::new(DavMetrics::new()),
         })
     }
 
@@ -85,6 +89,7 @@ impl<S, A> AppState<S, A> {
             auth,
             config,
             imip,
+            metrics: Arc::new(DavMetrics::new()),
         })
     }
 }
@@ -100,13 +105,17 @@ async fn trace_and_timeout<S, A>(
     let span = tracing::info_span!("dav_request", %method, %path);
 
     async move {
-        if let Ok(resp) = tokio::time::timeout(timeout, next.run(req)).await {
+        let resp = if let Ok(resp) = tokio::time::timeout(timeout, next.run(req)).await {
             tracing::info!(status = resp.status().as_u16(), "request completed");
             resp
         } else {
             tracing::warn!(timeout_ms = timeout.as_millis(), "request timed out");
             (StatusCode::GATEWAY_TIMEOUT, "request timeout").into_response()
-        }
+        };
+        state
+            .metrics
+            .record_http_request(method.as_str(), resp.status().as_u16());
+        resp
     }
     .instrument(span)
     .await
@@ -125,7 +134,9 @@ where
     let base_slash = format!("{base}/");
 
     Router::new()
+        .route("/health", get(handlers::healthz))
         .route("/healthz", get(handlers::healthz))
+        .route("/metrics", get(handlers::metrics::<S, A>))
         .route(
             "/.well-known/caldav",
             any(handlers::well_known_redirect::<S, A>),

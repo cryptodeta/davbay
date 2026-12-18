@@ -35,12 +35,23 @@ const DAV_CAPABILITIES: &str =
 const DAV_ALLOW_METHODS: &str =
     "OPTIONS, GET, HEAD, PUT, POST, DELETE, PROPFIND, PROPPATCH, REPORT, MKCALENDAR, MKCOL, COPY, MOVE, LOCK, UNLOCK, ACL";
 
-/// Simple health check endpoint.
+/// Simple health check endpoint (`/health` and `/healthz`).
 pub async fn healthz() -> impl IntoResponse {
     Json(json!({
         "status": "ok",
         "service": "davbay"
     }))
+}
+
+/// Prometheus `/metrics` endpoint exposing DAV request, lock, item, scheduling, and auth counters.
+pub async fn metrics<S, A>(State(state): State<Arc<AppState<S, A>>>) -> Response {
+    let body = state.metrics.render_prometheus();
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    resp
 }
 
 /// RFC 6764 `.well-known/caldav` and `.well-known/carddav` permanent discovery redirect.
@@ -90,11 +101,13 @@ async fn authenticate_principal<S: DavStore, A: DavAuthBackend>(
     headers: &HeaderMap,
 ) -> Result<Principal, ServerError> {
     let Some(creds) = parse_authorization_header(headers) else {
+        state.metrics.inc_auth_failures();
         return Err(ServerError::Unauthorized {
             realm: state.config.realm.clone(),
         });
     };
     let Some(username) = state.auth.authenticate(creds).await? else {
+        state.metrics.inc_auth_failures();
         return Err(ServerError::Unauthorized {
             realm: state.config.realm.clone(),
         });
@@ -103,8 +116,11 @@ async fn authenticate_principal<S: DavStore, A: DavAuthBackend>(
         .store
         .get_principal_by_username(&username)
         .await
-        .map_err(|_| ServerError::Unauthorized {
-            realm: state.config.realm.clone(),
+        .map_err(|_| {
+            state.metrics.inc_auth_failures();
+            ServerError::Unauthorized {
+                realm: state.config.realm.clone(),
+            }
         })
 }
 
@@ -669,12 +685,20 @@ async fn collection_handler<S: DavStore, A: DavAuthBackend>(
                 owner.username,
                 col.slug
             );
-            handle_lock(&state.store, &col_path, &actor, &headers, &body).await
+            handle_lock(
+                &state.store,
+                &state.metrics,
+                &col_path,
+                &actor,
+                &headers,
+                &body,
+            )
+            .await
         }
         "UNLOCK" => {
             let col = state.store.get_collection(owner.id, kind, &slug).await?;
             ensure_privilege(&state.store, col.id, actor.id, AclPrivilege::Write).await?;
-            handle_unlock(&state.store, &headers).await
+            handle_unlock(&state.store, &state.metrics, &headers).await
         }
         "PROPPATCH" => {
             let col = state.store.get_collection(owner.id, kind, &slug).await?;
@@ -1268,7 +1292,13 @@ async fn object_handler<S: DavStore, A: DavAuthBackend>(
             }
 
             let (status, etag) = match outcome {
-                PutOutcome::Created(obj) => (StatusCode::CREATED, obj.etag),
+                PutOutcome::Created(obj) => {
+                    match kind {
+                        CollectionKind::Calendar => state.metrics.inc_calendar_items(),
+                        CollectionKind::Addressbook => state.metrics.inc_addressbook_items(),
+                    }
+                    (StatusCode::CREATED, obj.etag)
+                }
                 PutOutcome::Updated(obj) => (StatusCode::NO_CONTENT, obj.etag),
             };
             let mut resp = status.into_response();
@@ -1300,6 +1330,10 @@ async fn object_handler<S: DavStore, A: DavAuthBackend>(
                 .store
                 .delete_object(col.id, &object_name, if_match)
                 .await?;
+            match kind {
+                CollectionKind::Calendar => state.metrics.dec_calendar_items(),
+                CollectionKind::Addressbook => state.metrics.dec_addressbook_items(),
+            }
             if let Some(ref cal) = existing_cal {
                 if cal.organizer().is_some() && !cal.attendees().is_empty() {
                     run_implicit_scheduling_on_delete(&state, &actor, cal).await;
@@ -1370,11 +1404,19 @@ async fn object_handler<S: DavStore, A: DavAuthBackend>(
         }
         "LOCK" => {
             ensure_privilege(&state.store, col.id, actor.id, AclPrivilege::Write).await?;
-            handle_lock(&state.store, &obj_path, &actor, &headers, &body).await
+            handle_lock(
+                &state.store,
+                &state.metrics,
+                &obj_path,
+                &actor,
+                &headers,
+                &body,
+            )
+            .await
         }
         "UNLOCK" => {
             ensure_privilege(&state.store, col.id, actor.id, AclPrivilege::Write).await?;
-            handle_unlock(&state.store, &headers).await
+            handle_unlock(&state.store, &state.metrics, &headers).await
         }
         _ => Err(ServerError::MethodNotAllowed),
     }
@@ -1619,6 +1661,7 @@ pub async fn schedule_outbox<S: DavStore, A: DavAuthBackend>(
                     });
                 } else {
                     // Deliver iTIP REQUEST / REPLY / CANCEL to recipient's inbox.
+                    state.metrics.inc_scheduling_deliveries();
                     state
                         .store
                         .create_schedule_message(NewScheduleMessage {
@@ -1801,6 +1844,7 @@ async fn ensure_not_locked<S: DavStore>(
 
 async fn handle_lock<S: DavStore>(
     store: &S,
+    metrics: &crate::metrics::DavMetrics,
     resource_path: &str,
     actor: &Principal,
     headers: &HeaderMap,
@@ -1836,7 +1880,8 @@ async fn handle_lock<S: DavStore>(
                 depth,
                 expires_at,
             })
-            .await?
+            .await
+            .inspect(|_| metrics.inc_active_locks())?
     };
 
     let active_xml = ActiveLockXml {
@@ -1860,6 +1905,7 @@ async fn handle_lock<S: DavStore>(
 
 async fn handle_unlock<S: DavStore>(
     store: &S,
+    metrics: &crate::metrics::DavMetrics,
     headers: &HeaderMap,
 ) -> Result<Response, ServerError> {
     let raw = headers
@@ -1872,6 +1918,7 @@ async fn handle_unlock<S: DavStore>(
         .trim_end_matches('>')
         .trim();
     store.delete_lock(token).await?;
+    metrics.dec_active_locks();
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -1895,6 +1942,7 @@ async fn run_implicit_scheduling_on_put<S: DavStore, A: DavAuthBackend>(
                 continue;
             }
             if let Ok(target) = state.store.get_principal_by_email(att_email).await {
+                state.metrics.inc_scheduling_deliveries();
                 let _ = state
                     .store
                     .create_schedule_message(NewScheduleMessage {
@@ -1925,6 +1973,8 @@ async fn run_implicit_scheduling_on_put<S: DavStore, A: DavAuthBackend>(
         // Attendee updated their PARTSTAT -> deliver iTIP REPLY to organizer & update organizer's event!
         let itip_data = cal.with_method("REPLY").to_ical_string();
         if let Ok(org_principal) = state.store.get_principal_by_email(org_email).await {
+            state.metrics.inc_scheduling_deliveries();
+            state.metrics.inc_scheduling_deliveries();
             let _ = state
                 .store
                 .create_schedule_message(NewScheduleMessage {

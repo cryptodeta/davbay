@@ -1,66 +1,109 @@
 # davbay
 
-**davbay** is a production-grade, standards-compliant **CalDAV (RFC 4791)**, **CardDAV (RFC 6352)**, **WebDAV Sync (RFC 6578)**, **WebDAV ACL (RFC 3744)**, and **CalDAV Scheduling (RFC 6638)** server written from scratch in pure Rust (`#![forbid(unsafe_code)]`).
+[![CI](https://github.com/foisalislambd/davbay/actions/workflows/ci.yml/badge.svg)](https://github.com/foisalislambd/davbay/actions/workflows/ci.yml)
+[![Release](https://github.com/foisalislambd/davbay/actions/workflows/release.yml/badge.svg)](https://github.com/foisalislambd/davbay/actions/workflows/release.yml)
+[![Rust](https://img.shields.io/badge/rust-1.82%2B-orange.svg)](https://www.rust-lang.org/)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
 
-It is built both as a **standalone CalDAV/CardDAV daemon & library suite** (an alternative to Radicale, Baïkal, or SabreDAV) and as the groupware backend engine of **[Mailox](https://github.com/foisalislambd/mailox)** — replacing Mailcow's `sogo-mailcow` + `memcached-mailcow` CalDAV/CardDAV stack with a single async Rust workspace using a fraction of the RAM.
+**Memory-safe Rust CalDAV & CardDAV server** — built as the lightweight SOGo DAV replacement for the **[Mailox](https://github.com/foisalislambd/mailox)** mail server suite, and fully usable standalone with Apple Calendar/Contacts, Thunderbird, DAVx5, and Nextcloud/web clients.
 
 ---
 
-## Workspace Crates
+## Ecosystem Role
 
-| Crate | Purpose |
+| Engine | Role | Replaces |
+| --- | --- | --- |
+| **[mailox](https://github.com/foisalislambd/mailox)** | Admin Console, API, Webmail, ACME/TLS, Watchdog | Mailcow UI + ACME |
+| **[mxwire](https://github.com/foisalislambd/mxwire)** | SMTP/SMTPS/Submission/LMTP MTA, Queue, DKIM, MTA-STS/DANE | Postfix |
+| **[mxshield](https://github.com/foisalislambd/mxshield)** | Anti-spam, SPF/DKIM/DMARC/ARC, Bayes, Attachment Inspector | Rspamd + Olefy |
+| **[dovecrate](https://github.com/foisalislambd/dovecrate)** | IMAP4rev2, POP3, LMTP, Sieve/ManageSieve, JMAP, Tantivy FTS | Dovecot |
+| **[davbay](https://github.com/foisalislambd/davbay)** *(this repo)* | CalDAV & CardDAV Groupware Server | SOGo DAV |
+
+## Capabilities & Supported RFCs
+
+- **WebDAV Core:** RFC 4918 (`OPTIONS`, `PROPFIND`, `PROPPATCH`, `MKCOL`, `GET`, `PUT`, `DELETE`, `COPY`, `MOVE`, `LOCK`/`UNLOCK`), **Sync-Collection** (RFC 6578), **ACL & Delegation** (RFC 3744), **`.well-known` Discovery** (RFC 6764).
+- **CalDAV (RFC 4791):** `MKCALENDAR`, `calendar-query`, `calendar-multiget`, `free-busy-query`, iCalendar (RFC 5545) with full `RRULE` recurrence expansion, **Auto-Scheduling** (RFC 6638) & **iMIP** (RFC 6047).
+- **CardDAV (RFC 6352):** Addressbook CRUD, `addressbook-query`, `addressbook-multiget`, vCard 3.0 & 4.0 (RFC 2426 / RFC 6350) including Apple item-group extensions.
+- **Auth & Storage:** HTTP Basic (Argon2id) & Bearer token authentication, in-memory or **PostgreSQL 17** (`PgDavStore` & `PgAuthBackend`), XXE/nesting XML hardening, `/health`, `/healthz`, and Prometheus `/metrics`.
+
+## Workspace Crates (7 Crates)
+
+| Crate | Description |
 | --- | --- |
-| `davbay-ical` | RFC 5545 iCalendar parser & serializer (75-octet folding), timezone-aware (`chrono-tz`) RRULE recurrence engine (`DAILY`/`WEEKLY`/`MONTHLY`/`YEARLY`, ordinals like `2MO`/`-1FR`, `EXDATE`, `RDATE`, `RECURRENCE-ID` overrides, DoS-bounded expansion), time-range queries, and `VFREEBUSY` calculator |
-| `davbay-vcard` | RFC 6350 (vCard 4.0) & RFC 2426 (vCard 3.0) parser & serializer preserving Apple/Thunderbird `item1.` property groups, plus full RFC 6352 `addressbook-query` filter evaluator (`contains`, `equals`, `starts-with`, `ends-with`, `is-not-defined`, `negate-condition`, `anyof`/`allof`, `param-filter`) |
-| `davbay-formats` | Unified facade crate re-exporting `davbay-ical` and `davbay-vcard` |
-| `davbay-xml` | WebDAV (RFC 4918), CalDAV (RFC 4791), CardDAV (RFC 6352), Sync Collection (RFC 6578), and CalDAV Scheduling (RFC 6638) XML request parser and `207 Multi-Status` / `<C:schedule-response>` serializer |
-| `davbay-store` | Async `DavStore` trait, production PostgreSQL (`sqlx`) `PgDavStore`, embedded SQL migrations (`dav_principals`, `dav_collections`, `dav_objects`, `dav_sync_log`, `dav_acls`, `dav_schedule_messages`), atomic SHA-256 ETag concurrency, and `InMemoryDavStore` |
-| `davbay-server` | Async `axum` HTTP/WebDAV server with `.well-known` discovery, `OPTIONS`, `PROPFIND`, `PROPPATCH`, `MKCALENDAR`, `MKCOL`, `GET`/`HEAD`/`PUT`/`DELETE`, full `REPORT` dispatcher, RFC 6638 inbox/outbox scheduling, Argon2id Basic & Bearer auth, request timeouts, body limits, and structured `tracing` spans |
-| `davbay-cli` | Standalone `davbay` binary (`serve`, `principal create`, `migration`, `hash-password`) with startup config validation and graceful `SIGINT`/`SIGTERM` shutdown |
+| `davbay-xml` | Hardened WebDAV/CalDAV/CardDAV XML parser & serializer |
+| `davbay-ical` | iCalendar (RFC 5545) parser, `RRULE` engine, `VFREEBUSY`, calendar filters |
+| `davbay-vcard` | vCard 3.0/4.0 parser/serializer and addressbook query filters |
+| `davbay-formats` | Shared format negotiation & validation helpers |
+| `davbay-store` | `DavStore` trait, in-memory store, `PgDavStore` & SQL migrations |
+| `davbay-server` | Axum DAV server, RFC 6638 scheduling/iMIP, ACLs, auth, `/health` & `/metrics` |
+| `davbay-cli` | `davbay` daemon and principal/password/migration CLI |
 
----
+## Quick Start
 
-## Mailcow SOGo CalDAV/CardDAV Parity Matrix
-
-| Capability | Mailcow (`sogo-mailcow`) | `davbay` | Notes |
-| --- | --- | --- | --- |
-| CalDAV (RFC 4791) | Yes (Objective-C / GNUstep) | **Yes** | `MKCALENDAR`, `PROPFIND`, `PROPPATCH`, `PUT`/`GET`/`DELETE`, RRULE-expanded `calendar-query`, `calendar-multiget`, `free-busy-query` |
-| RRULE Expansion (RFC 5545) | Yes | **Yes** | `DAILY`/`WEEKLY`/`MONTHLY`/`YEARLY`, `INTERVAL`, `COUNT`, `UNTIL`, `BYDAY` ordinals, `BYMONTHDAY`, `BYMONTH`, `WKST`, `EXDATE`, `RDATE`, `RECURRENCE-ID`, `chrono-tz` DST |
-| CardDAV (RFC 6352) | Yes | **Yes** | vCard 3.0 & 4.0, Apple `item1.` groups, `MKCOL`, full `addressbook-query` & `addressbook-multiget` |
-| CalDAV Scheduling (RFC 6638) | Yes | **Yes** | `/principals/{user}/inbox/` & `outbox/` `POST` free-busy & iTIP `REQUEST`/`REPLY`/`CANCEL` local delivery |
-| Service Discovery (RFC 6764) | Nginx rewrite | **Built-in** | `/.well-known/caldav` and `/.well-known/carddav` -> `301 /dav/` |
-| Delta Sync (RFC 6578) | Yes | **Yes** | Monotonic `sync-token` + `404 Not Found` deletion tombstones + `CS:getctag` |
-| ETag Concurrency | Yes | **Yes** | Atomic `If-Match` / `If-None-Match: *` returning `412 Precondition Failed` |
-| Sharing & ACLs (RFC 3744) | Yes | **Yes** | Per-collection principal grants (`read`/`write`/`admin`/granular) enforced on all handlers |
-| Storage Backend | MariaDB + Memcached | **PostgreSQL 15+ (`sqlx`)** | `PgDavStore` + `migrations/0001_initial.sql` + `InMemoryDavStore` for dev/tests |
-| Auth Integration | SOGo / Dovecot | **Argon2id + Pluggable `DavAuthBackend`** | HTTP Basic (Argon2id) & Bearer tokens |
-| Typical RAM Footprint | ~500 MB–1.5 GB | **< 30 MB** | Single async Tokio/Axum binary, `#![forbid(unsafe_code)]` |
-
----
-
-## Quickstart
+### Docker (GHCR)
 
 ```bash
-# 1. Copy the example configuration
-cp davbay.example.toml davbay.toml
-
-# 2. (Optional) Generate an Argon2id password hash
-cargo run --bin davbay -- hash-password "my-strong-password"
-
-# 3. Run the standalone server
-cargo run --bin davbay -- serve --config davbay.toml
-
-# 4. Verify health and .well-known discovery
-curl -i http://127.0.0.1:8080/healthz
-curl -i http://127.0.0.1:8080/.well-known/caldav
+docker pull ghcr.io/foisalislambd/davbay:latest
+docker run -d --name davbay \
+  -p 8082:8082 \
+  -v $(pwd)/davbay.toml:/etc/davbay/davbay.toml:ro \
+  -e DAVBAY_CONFIG=/etc/davbay/davbay.toml \
+  ghcr.io/foisalislambd/davbay:latest
 ```
 
----
+### Build from Source
 
-## Development & Verification
+```bash
+cargo build --release --locked --bin davbay
+cp davbay.example.toml davbay.toml
+
+# Hash a password with Argon2id for davbay.toml
+./target/release/davbay hash-password "my-secret-password"
+
+# Print embedded PostgreSQL SQL migration
+./target/release/davbay migration
+
+# Run the standalone CalDAV/CardDAV server
+./target/release/davbay --config davbay.toml serve --bind 0.0.0.0:8082
+
+# Verify health & RFC 6764 discovery
+curl -fsS http://127.0.0.1:8082/health
+curl -i http://127.0.0.1:8082/.well-known/caldav
+```
+
+## Ports & Endpoints
+
+| Port / Path | Purpose |
+| --- | --- |
+| `8082/tcp` (Docker) / `--bind` / `DAVBAY_BIND` | HTTP/WebDAV listener (terminate TLS at reverse proxy) |
+| `GET /.well-known/caldav` & `/.well-known/carddav` | RFC 6764 permanent redirects to `/dav` |
+| `/dav/...` | CalDAV & CardDAV principals, calendars, addressbooks, scheduling inbox/outbox |
+| `GET /health` & `GET /healthz` | Health check (JSON) |
+| `GET /metrics` | Prometheus exposition metrics |
+
+## Testing & Verification
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+python3 tools/check.py --all
 ```
+
+Live PostgreSQL integration test:
+
+```bash
+DATABASE_URL=postgres://davbay:davbay@127.0.0.1:5432/davbay_test \
+  cargo test -p davbay-server --test postgres_live -- --ignored --nocapture
+```
+
+## Releases
+
+Releases are driven by root `VERSION.md` (strict `X.Y.Z` semver). Pushing to `main` with a version strictly greater than the latest `vX.Y.Z` tag triggers `.github/workflows/release.yml` to run the full quality gate, publish `ghcr.io/foisalislambd/davbay`, and create a GitHub Release with tarball and `SHA256SUMS.txt`.
+
+## Documentation
+
+- [Operations Guide](docs/OPERATIONS.md) — configuration, env vars, Prometheus metrics, Docker/systemd deployment & troubleshooting
+- [Architecture](docs/architecture.md)
+- [Configuration Reference](docs/configuration.md)
+- [Agent & Contributor Guide](AGENTS.md)

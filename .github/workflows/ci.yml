@@ -52,7 +52,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -U davbay"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
@@ -67,7 +67,7 @@ jobs:
 
       - name: Run live PostgreSQL integration tests
         env:
-          DATABASE_URL: postgres://davbay:davbay@localhost:5432/davbay_test
+          DATABASE_URL: postgres://davbay:davbay@127.0.0.1:5432/davbay_test
         run: cargo test --workspace -- --ignored --nocapture
 
   docker:

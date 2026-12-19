@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT OR Apache-2.0"
@@ -37,12 +37,12 @@ too_many_lines = "allow"
 doc_markdown = "allow"
 
 [workspace.dependencies]
-davbay-xml = { path = "crates/davbay-xml", version = "0.2.0" }
-davbay-ical = { path = "crates/davbay-ical", version = "0.2.0" }
-davbay-vcard = { path = "crates/davbay-vcard", version = "0.2.0" }
-davbay-formats = { path = "crates/davbay-formats", version = "0.2.0" }
-davbay-store = { path = "crates/davbay-store", version = "0.2.0" }
-davbay-server = { path = "crates/davbay-server", version = "0.2.0" }
+davbay-xml = { path = "crates/davbay-xml", version = "0.1.0" }
+davbay-ical = { path = "crates/davbay-ical", version = "0.1.0" }
+davbay-vcard = { path = "crates/davbay-vcard", version = "0.1.0" }
+davbay-formats = { path = "crates/davbay-formats", version = "0.1.0" }
+davbay-store = { path = "crates/davbay-store", version = "0.1.0" }
+davbay-server = { path = "crates/davbay-server", version = "0.1.0" }
 
 anyhow = "1"
 argon2 = "0.5"

@@ -16,13 +16,13 @@ Guide for AI coding agents and contributors working on **davbay** (the Rust CalD
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/davbay-xml` | WebDAV/CalDAV/CardDAV XML parser & serializer with strict XXE/DTD rejection and nesting depth bounds. |
-| `crates/davbay-ical` | iCalendar (RFC 5545) parser/serializer, `RRULE` recurrence expansion, `VFREEBUSY` computation, `calendar-query` filters. |
-| `crates/davbay-vcard` | vCard 3.0 & 4.0 (RFC 2426/6350) parser/serializer (including Apple item groups), `addressbook-query` filters. |
-| `crates/davbay-formats` | Shared format utilities, content-type negotiation, and validation helpers. |
-| `crates/davbay-store` | `DavStore` trait, in-memory store, `PgDavStore` (PostgreSQL migrations `0001_initial.sql` + `0002_locks_auth_and_scheduling.sql`), sync-tokens, WebDAV locks, RFC 3744 ACLs. |
-| `crates/davbay-server` | Axum WebDAV/CalDAV/CardDAV router, `.well-known` discovery (RFC 6764), COPY/MOVE/LOCK, RFC 6638 auto-scheduling + iMIP (RFC 6047), Argon2id Basic & Bearer auth (`StaticAuthenticator` & `PgAuthBackend`), `/health`, `/healthz`, `/metrics`. |
-| `crates/davbay-cli` | `davbay` binary: `serve`, `principal create`, `migration`, `hash-password`. |
+| `src/xml` | WebDAV/CalDAV/CardDAV XML parser & serializer with strict XXE/DTD rejection and nesting depth bounds. |
+| `src/ical` | iCalendar (RFC 5545) parser/serializer, `RRULE` recurrence expansion, `VFREEBUSY` computation, `calendar-query` filters. |
+| `src/vcard` | vCard 3.0 & 4.0 (RFC 2426/6350) parser/serializer (including Apple item groups), `addressbook-query` filters. |
+| `src/formats` | Shared format utilities, content-type negotiation, and validation helpers. |
+| `src/store` | `DavStore` trait, in-memory store, `PgDavStore` (PostgreSQL migrations `0001_initial.sql` + `0002_locks_auth_and_scheduling.sql`), sync-tokens, WebDAV locks, RFC 3744 ACLs. |
+| `src/server` | Axum WebDAV/CalDAV/CardDAV router, `.well-known` discovery (RFC 6764), COPY/MOVE/LOCK, RFC 6638 auto-scheduling + iMIP (RFC 6047), Argon2id Basic & Bearer auth (`StaticAuthenticator` & `PgAuthBackend`), `/health`, `/healthz`, `/metrics`. |
+| `src/main.rs` | `davbay` binary: `serve`, `principal create`, `migration`, `hash-password`. |
 
 ## 3. Non-Negotiable Engineering & Security Invariants
 
@@ -49,7 +49,7 @@ Live PostgreSQL integration test:
 
 ```bash
 DATABASE_URL=postgres://davbay:davbay@127.0.0.1:5432/davbay_test \
-  cargo test -p davbay-server --test postgres_live -- --ignored --nocapture
+  cargo test --test postgres_live -- --ignored --nocapture
 ```
 
 ## 5. Release Process (`VERSION.md` Strict Semver Rule)
@@ -59,7 +59,7 @@ Releases are automated by `.github/workflows/release.yml` on push to `main`:
 - **Source of truth:** Root `VERSION.md` contains a single strict `X.Y.Z` semver line (e.g. `0.1.0`) and **must match** `[workspace.package].version` in `Cargo.toml`.
 - **Strict bump gate:** If `VERSION.md <= latest vX.Y.Z git tag`, CI skips cleanly without tagging or publishing.
 - **Never create git tags manually.** Bump `VERSION.md` and `Cargo.toml` together when ready to release.
-- **crates.io Trusted Publishing (OIDC):** `.github/workflows/release.yml` authenticates via `rust-lang/crates-io-auth-action@v1` (`id-token: write`) with no long-lived API token secret and publishes all workspace crates in topological order (`davbay-store` -> `davbay-xml` -> `davbay-ical` -> `davbay-vcard` -> `davbay-formats` -> `davbay-server` -> `davbay-cli`). Keep internal `[workspace.dependencies]` versions in sync with `VERSION.md`.
+- **crates.io Trusted Publishing (OIDC):** `.github/workflows/release.yml` authenticates via `rust-lang/crates-io-auth-action@v1` (`id-token: write`) with no long-lived API token secret and publishes the single `davbay` crate (`cargo publish --locked`). Keep `Cargo.toml` package version in sync with `VERSION.md`.
 
 ## 6. Porting & Progress Honesty Rules
 

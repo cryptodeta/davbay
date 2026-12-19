@@ -3,8 +3,9 @@
 FROM rust:1-bookworm AS builder
 WORKDIR /usr/src/davbay
 
-COPY Cargo.toml Cargo.lock ./
-COPY crates ./crates
+COPY Cargo.toml Cargo.lock README.md ./
+COPY src ./src
+COPY migrations ./migrations
 
 RUN cargo build --release --locked --bin davbay
 

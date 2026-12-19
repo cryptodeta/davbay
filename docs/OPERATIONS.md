@@ -23,7 +23,7 @@ Production deployment, configuration, observability, and troubleshooting guide f
 | `DAVBAY_CONFIG` | Path to `davbay.toml` configuration file. |
 | `DAVBAY_BIND` | Override HTTP bind address (e.g. `0.0.0.0:8082`). |
 | `RUST_LOG` | Tracing filter override. |
-| `DATABASE_URL` | Used by `cargo test -p davbay-server --test postgres_live -- --ignored` for live PostgreSQL testing. |
+| `DATABASE_URL` | Used by `cargo test --test postgres_live -- --ignored` for live PostgreSQL testing. |
 
 ## 2. Network Ports & Reverse Proxy
 

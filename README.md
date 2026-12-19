@@ -30,13 +30,19 @@
 
 | Crate | Description |
 | --- | --- |
-| `davbay-xml` | Hardened WebDAV/CalDAV/CardDAV XML parser & serializer |
-| `davbay-ical` | iCalendar (RFC 5545) parser, `RRULE` engine, `VFREEBUSY`, calendar filters |
-| `davbay-vcard` | vCard 3.0/4.0 parser/serializer and addressbook query filters |
-| `davbay-formats` | Shared format negotiation & validation helpers |
-| `davbay-store` | `DavStore` trait, in-memory store, `PgDavStore` & SQL migrations |
-| `davbay-server` | Axum DAV server, RFC 6638 scheduling/iMIP, ACLs, auth, `/health` & `/metrics` |
-| `davbay-cli` | `davbay` daemon and principal/password/migration CLI |
+| `src/xml/` | Hardened WebDAV/CalDAV/CardDAV XML parser & serializer |
+| `src/ical/` | iCalendar (RFC 5545) parser, `RRULE` engine, `VFREEBUSY`, calendar filters |
+| `src/vcard/` | vCard 3.0/4.0 parser/serializer and addressbook query filters |
+| `src/formats/` | Shared format negotiation & validation helpers |
+| `src/store/` | `DavStore` trait, in-memory store, `PgDavStore` & SQL migrations |
+| `src/server/` | Axum DAV server, RFC 6638 scheduling/iMIP, ACLs, auth, `/health` & `/metrics` |
+| `src/main.rs` | `davbay` daemon and principal/password/migration CLI |
+
+## Install
+
+```bash
+cargo install davbay
+```
 
 ## Quick Start
 
@@ -94,7 +100,7 @@ Live PostgreSQL integration test:
 
 ```bash
 DATABASE_URL=postgres://davbay:davbay@127.0.0.1:5432/davbay_test \
-  cargo test -p davbay-server --test postgres_live -- --ignored --nocapture
+  cargo test --test postgres_live -- --ignored --nocapture
 ```
 
 ## Releases

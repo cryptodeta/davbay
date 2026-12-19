@@ -37,11 +37,15 @@ impl DavMetrics {
 
     /// Decrement active WebDAV lock gauge (clamped at 0).
     pub fn dec_active_locks(&self) {
-        let _ = self
-            .active_locks
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(1).max(0))
-            });
+        let mut cur = self.active_locks.load(Ordering::Relaxed);
+        while let Err(next) = self.active_locks.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(1).max(0),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = next;
+        }
     }
 
     /// Increment calendar items gauge on object creation.
@@ -51,11 +55,15 @@ impl DavMetrics {
 
     /// Decrement calendar items gauge on object deletion (clamped at 0).
     pub fn dec_calendar_items(&self) {
-        let _ = self
-            .calendar_items
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(1).max(0))
-            });
+        let mut cur = self.calendar_items.load(Ordering::Relaxed);
+        while let Err(next) = self.calendar_items.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(1).max(0),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = next;
+        }
     }
 
     /// Increment addressbook items gauge on object creation.
@@ -65,11 +73,15 @@ impl DavMetrics {
 
     /// Decrement addressbook items gauge on object deletion (clamped at 0).
     pub fn dec_addressbook_items(&self) {
-        let _ = self
-            .addressbook_items
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(1).max(0))
-            });
+        let mut cur = self.addressbook_items.load(Ordering::Relaxed);
+        while let Err(next) = self.addressbook_items.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(1).max(0),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = next;
+        }
     }
 
     /// Increment RFC 6638 / iMIP scheduling deliveries counter.

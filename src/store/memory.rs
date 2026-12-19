@@ -1039,11 +1039,14 @@ END:VCALENDAR
             .await
             .unwrap();
         store.delete_lock(&lock.token).await.unwrap();
-        assert!(store
-            .get_locks("/dav/calendars/alice/default/moved.ics")
-            .await
-            .unwrap()
-            .is_empty());
+        assert_eq!(
+            store
+                .get_locks("/dav/calendars/alice/default/moved.ics")
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
 
         // Verify second migration SQL contains new tables/columns
         assert!(crate::store::SECOND_MIGRATION_SQL.contains("dav_locks"));
